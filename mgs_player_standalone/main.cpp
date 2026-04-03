@@ -1455,9 +1455,29 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         SDL_SetRenderDrawColor(renderer, 20, 50, 28, 255);
         SDL_RenderDrawRect(renderer, &freqBg2);
 
-        // Frequency number (time display, like 140.85)
+        // Codec frequency based on characters in conversation
+        // Canonical MGS1 frequencies:
+        // 140.85 = Campbell, 140.96 = Meyling, 141.12 = Otacon
+        // 140.15 = Miller, 141.80 = Nastasha, 140.48 = Naomi
+        // 141.52 = Deepthroat/Informer, 140.25 = Meryl
+        auto getFreq = [&]() -> const char* {
+            for (auto &name : vox.charas) {
+                if (name == "CAMPBELL") return "140.85";
+                if (name == "MEYLING") return "140.96";
+                if (name == "OTACON") return "141.12";
+                if (name == "MILLER") return "140.15";
+                if (name == "NASTASHA") return "141.80";
+                if (name == "NAOMI") return "140.48";
+                if (name == "MERYL") return "140.25";
+                if (name == "WOLF") return "140.48";
+                if (name == "NINJA") return "140.85";
+                if (name == "JIMHOUSEMA") return "141.52";
+                if (name == "LIQUID") return "140.85";
+            }
+            return "140.85";
+        };
         char freqStr[16];
-        snprintf(freqStr, sizeof(freqStr), "%d.%02d", posMs / 60000, (posMs / 600) % 100);
+        snprintf(freqStr, sizeof(freqStr), "%s", getFreq());
         int freqTW = sdlTextWidth(freqStr, 3);
         sdlDrawText(renderer, freqX + (freqW - freqTW) / 2, panY + (panH - 24) / 2,
                     freqStr, {170, 240, 190, 255}, 3);
