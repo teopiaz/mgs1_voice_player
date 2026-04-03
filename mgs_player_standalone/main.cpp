@@ -895,7 +895,8 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 const VoxData &vox,
                                 const std::map<std::string, SDL_Texture*> &faceTextures,
                                 int activeTrack, int posMs, int totalMs,
-                                const std::string &caption, int scanlineY) {
+                                const std::string &caption, int scanlineY,
+                                int bankIndex = -1) {
     int winW, winH;
     SDL_GetWindowSize(window, &winW, &winH);
 
@@ -1113,6 +1114,14 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         sdlDrawText(renderer, textPadX, textY, wrapped.c_str(), {210, 230, 215, 255}, 2);
     }
 
+    // Bank number label (top-right corner)
+    if (bankIndex >= 0) {
+        char bankLabel[32];
+        snprintf(bankLabel, sizeof(bankLabel), "Bank %d", bankIndex);
+        int labelW = sdlTextWidth(bankLabel, 1);
+        sdlDrawText(renderer, winW - marginX - labelW, marginY, bankLabel, {50, 100, 60, 255}, 1);
+    }
+
     SDL_RenderPresent(renderer);
 }
 
@@ -1126,7 +1135,8 @@ static void signalHandler(int) {
     g_stopPlayback = true;
 }
 
-static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
+// Returns: 0=finished naturally, 1=user quit, 2=user stopped (ESC/Q)
+static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -1) {
     auto &captions = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
                      ? vox.captionsLang1 : vox.captionsLang2;
     auto &trackChanges = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
@@ -1138,7 +1148,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     ma_result result = ma_decoder_init_memory(vox.wavData.data(), vox.wavData.size(), &decoderConfig, &decoder);
     if (result != MA_SUCCESS) {
         fprintf(stderr, "Failed to init audio decoder: %d\n", result);
-        return false;
+        return 1;
     }
 
     ma_device_config deviceConfig = ma_device_config_init(ma_device_type_playback);
@@ -1156,7 +1166,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     if (result != MA_SUCCESS) {
         fprintf(stderr, "Failed to init audio device: %d\n", result);
         ma_decoder_uninit(&decoder);
-        return false;
+        return 1;
     }
 
     result = ma_device_start(&device);
@@ -1164,7 +1174,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
         fprintf(stderr, "Failed to start audio device: %d\n", result);
         ma_device_uninit(&device);
         ma_decoder_uninit(&decoder);
-        return false;
+        return 1;
     }
 
     ma_uint64 totalFrames;
@@ -1246,15 +1256,16 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
         }
 
         sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
-                            stableTrack, posMs, totalMs, caption, scanlineY);
+                            stableTrack, posMs, totalMs, caption, scanlineY, bankIndex);
         scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
     }
 
+    bool userStopped = g_stopPlayback;
     ma_device_uninit(&device);
     ma_decoder_uninit(&decoder);
-    return true;
+    return userStopped ? 2 : 0;
 }
 
 // ── Search ──
@@ -1392,7 +1403,8 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
                         selected = std::max(0, viewSize - 1);
                         scrollOffset = std::max(0, viewSize - pageSize);
                     } else if (sym == SDLK_RETURN) {
-                        if (viewSize > 0) {
+                        // Play from selected bank, auto-advance to next
+                        while (viewSize > 0 && g_running) {
                             int bi = getBankIndex(selected);
                             auto &b = banks[bi];
                             std::vector<uint8_t> bankData(fileData.begin() + b.offset,
@@ -1401,9 +1413,19 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
                             char bankName[32];
                             snprintf(bankName, sizeof(bankName), "bank_%d.vox", bi);
 
+                            int ret = 1;
                             if (parseVoxBuffer(bankData, bankName, vox)) {
-                                playVox(vox, useLang1, useLang2);
-                                g_stopPlayback = false;
+                                ret = playVox(vox, useLang1, useLang2, bi);
+                            }
+                            g_stopPlayback = false;
+                            if (ret != 0) break; // user stopped or error
+                            // Auto-advance to next bank
+                            if (selected < viewSize - 1) {
+                                selected++;
+                                if (selected >= scrollOffset + pageSize)
+                                    scrollOffset = selected - pageSize + 1;
+                            } else {
+                                break; // end of list
                             }
                         }
                     }
@@ -1856,15 +1878,13 @@ int main(int argc, char *argv[]) {
                    vox.channels < 2 ? "Mono" : "Stereo");
             if (!noPlay && !infoOnly) {
                 initSDL(); initFaceTextures();
-                initFaceTextures();
-                playVox(vox, useLang1, useLang2);
+                playVox(vox, useLang1, useLang2, bankNum);
                 cleanupSDL();
             }
             return 0;
         }
 
         initSDL(); initFaceTextures();
-        initFaceTextures();
         sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
         cleanupSDL();
         return 0;
@@ -1971,8 +1991,7 @@ int main(int argc, char *argv[]) {
             }
             if (!noPlay && !infoOnly) {
                 initSDL(); initFaceTextures();
-                initFaceTextures();
-                playVox(vox, useLang1, useLang2);
+                playVox(vox, useLang1, useLang2, bankNum);
                 cleanupSDL();
             }
             return 0;
@@ -1980,7 +1999,6 @@ int main(int argc, char *argv[]) {
 
         // Interactive browser (default for archives)
         initSDL(); initFaceTextures();
-        initFaceTextures();
         std::string archiveName = inputPath;
         auto slash = archiveName.find_last_of("/\\");
         if (slash != std::string::npos) archiveName = archiveName.substr(slash + 1);
