@@ -9,6 +9,11 @@
 
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#include "stb_image.h"
+
 #include "font.h"
 
 #include <cstdint>
@@ -24,8 +29,230 @@
 #include <chrono>
 #include <atomic>
 #include <csignal>
+#include <map>
 #include <termios.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+
+// ── Face image data ──
+
+struct FaceImage {
+    int width = 0, height = 0;
+    std::vector<uint8_t> pixels; // RGB
+};
+
+static std::map<std::string, FaceImage> g_faces;
+static std::string g_facesDir;
+
+static bool loadFace(const std::string &name) {
+    std::string path = g_facesDir + "/" + name + ".png";
+    int w, h, channels;
+    unsigned char *data = stbi_load(path.c_str(), &w, &h, &channels, 3);
+    if (!data) return false;
+    FaceImage img;
+    img.width = w;
+    img.height = h;
+    img.pixels.assign(data, data + w * h * 3);
+    stbi_image_free(data);
+    g_faces[name] = std::move(img);
+    return true;
+}
+
+static void loadAllFaces() {
+    const char *names[] = {
+        "SNAKE", "CAMPBELL", "NAOMI", "MEYLING", "NASTASHA",
+        "OTACON", "MERYL", "NINJA", "MILLER", "WOLF",
+        "NOISY", "JIMHOUSEMA", "LIQUID", nullptr
+    };
+    int loaded = 0;
+    for (int i = 0; names[i]; i++) {
+        if (loadFace(names[i])) loaded++;
+    }
+    if (loaded > 0)
+        fprintf(stderr, "Loaded %d face images from %s\n", loaded, g_facesDir.c_str());
+}
+
+static std::string findFacesDir(const std::string &inputPath) {
+    // Try several locations relative to the input file or binary
+    auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
+    std::vector<std::string> candidates = {
+        dir + "/../mgs_voice_player/data/faces",
+        dir + "/data/faces",
+        dir + "/faces",
+        "data/faces",
+        "../mgs_voice_player/data/faces",
+    };
+    for (auto &c : candidates) {
+        std::string test = c + "/SNAKE.png";
+        if (access(test.c_str(), R_OK) == 0)
+            return c;
+    }
+    return "";
+}
+
+// ── Terminal face renderer ──
+
+static int getTermWidth() {
+    struct winsize w;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0)
+        return w.ws_col;
+    return 80;
+}
+
+// Render faces side-by-side into terminal using half-block characters.
+// Returns a string buffer with ANSI escape codes, plus the number of lines used.
+static std::string renderFaces(const std::vector<std::string> &charas,
+                               int activeIndex, // 1-based track index, -1 = none
+                               int scanlineY,   // scanline position (pixel row)
+                               int &outLines) {
+    if (charas.empty() || g_faces.empty()) {
+        outLines = 0;
+        return "";
+    }
+
+    // Collect available faces
+    std::vector<const FaceImage*> faceImgs;
+    std::vector<std::string> faceNames;
+    for (auto &name : charas) {
+        auto it = g_faces.find(name);
+        if (it != g_faces.end()) {
+            faceImgs.push_back(&it->second);
+            faceNames.push_back(name);
+        }
+    }
+    if (faceImgs.empty()) { outLines = 0; return ""; }
+
+    int termW = getTermWidth();
+    int numFaces = faceImgs.size();
+    int srcW = faceImgs[0]->width;   // 52
+    int srcH = faceImgs[0]->height;  // 89
+
+    // Calculate scale to fit faces side-by-side with 2-char gaps
+    int gap = 2;
+    int availW = termW - (numFaces - 1) * gap;
+    int faceW = std::min(srcW, availW / numFaces);
+    // Scale height proportionally, each character = 2 pixel rows (half-block)
+    int faceH = (int)((double)faceW / srcW * srcH);
+    if (faceH % 2 != 0) faceH++; // make even for half-block pairs
+    int charRows = faceH / 2;
+
+    // Cap height to something reasonable
+    if (charRows > 30) {
+        charRows = 30;
+        faceH = charRows * 2;
+        faceW = (int)((double)faceH / srcH * srcW);
+    }
+
+    int totalW = numFaces * faceW + (numFaces - 1) * gap;
+    int leftPad = std::max(0, (termW - totalW) / 2);
+
+    std::string buf;
+    buf.reserve(charRows * totalW * 40); // rough estimate
+
+    for (int row = 0; row < charRows; row++) {
+        // Padding to center
+        for (int p = 0; p < leftPad; p++) buf += ' ';
+
+        for (int fi = 0; fi < numFaces; fi++) {
+            if (fi > 0) {
+                // Gap between faces
+                buf += "\033[0m";
+                for (int g = 0; g < gap; g++) buf += ' ';
+            }
+
+            auto *face = faceImgs[fi];
+            bool isActive = (fi + 1 == activeIndex);
+            int topPixelRow = row * 2;
+            int botPixelRow = row * 2 + 1;
+
+            for (int col = 0; col < faceW; col++) {
+                // Sample from source image (nearest neighbor)
+                int sx = col * srcW / faceW;
+                int syTop = topPixelRow * srcH / faceH;
+                int syBot = botPixelRow * srcH / faceH;
+                sx = std::min(sx, srcW - 1);
+                syTop = std::min(syTop, srcH - 1);
+                syBot = std::min(syBot, srcH - 1);
+
+                auto getPixel = [&](int px, int py) -> std::tuple<int,int,int> {
+                    int idx = (py * srcW + px) * 3;
+                    int r = face->pixels[idx];
+                    int g = face->pixels[idx+1];
+                    int b = face->pixels[idx+2];
+                    return {r, g, b};
+                };
+
+                auto [rT, gT, bT] = getPixel(sx, syTop);
+                auto [rB, gB, bB] = getPixel(sx, syBot);
+
+                if (isActive) {
+                    // Green codec tint (like original) + scanline effect
+                    // The source images are already green-tinted, just brighten
+                    int lT = (rT * 30 + gT * 59 + bT * 11) / 100;
+                    int lB = (rB * 30 + gB * 59 + bB * 11) / 100;
+
+                    // Scanline band effect
+                    int scanH = faceH / 6;
+                    int sy1 = scanlineY % faceH;
+                    int sy2 = (scanlineY + faceH/3) % faceH;
+                    bool scanTop = (topPixelRow >= sy1 && topPixelRow < sy1 + scanH) ||
+                                   (topPixelRow >= sy2 && topPixelRow < sy2 + scanH);
+                    bool scanBot = (botPixelRow >= sy1 && botPixelRow < sy1 + scanH) ||
+                                   (botPixelRow >= sy2 && botPixelRow < sy2 + scanH);
+
+                    // Active: bright green with glow (#adffd6)
+                    rT = std::min(255, (int)(lT * 0.68 + (scanTop ? 30 : 0)));
+                    gT = std::min(255, (int)(lT * 1.0  + (scanTop ? 40 : 0)));
+                    bT = std::min(255, (int)(lT * 0.84 + (scanTop ? 20 : 0)));
+                    rB = std::min(255, (int)(lB * 0.68 + (scanBot ? 30 : 0)));
+                    gB = std::min(255, (int)(lB * 1.0  + (scanBot ? 40 : 0)));
+                    bB = std::min(255, (int)(lB * 0.84 + (scanBot ? 20 : 0)));
+                } else {
+                    // Inactive: gray/dim
+                    int lT = (rT * 30 + gT * 59 + bT * 11) / 100;
+                    int lB = (rB * 30 + gB * 59 + bB * 11) / 100;
+                    rT = gT = bT = lT / 2;
+                    rB = gB = bB = lB / 2;
+                }
+
+                // Emit ANSI 24-bit color: fg=top, bg=bottom, char=▀
+                char esc[64];
+                snprintf(esc, sizeof(esc),
+                    "\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dm\xe2\x96\x80",
+                    rT, gT, bT, rB, gB, bB);
+                buf += esc;
+            }
+        }
+        buf += "\033[0m\n";
+    }
+
+    // Print character names below faces
+    for (int p = 0; p < leftPad; p++) buf += ' ';
+    for (int fi = 0; fi < numFaces; fi++) {
+        if (fi > 0) {
+            for (int g = 0; g < gap; g++) buf += ' ';
+        }
+        bool isActive = (fi + 1 == activeIndex);
+        std::string label = faceNames[fi];
+        int pad = (faceW - (int)label.length()) / 2;
+        if (pad < 0) pad = 0;
+
+        if (isActive)
+            buf += "\033[1;32m"; // bold green
+        else
+            buf += "\033[90m";   // dark gray
+
+        for (int p = 0; p < pad; p++) buf += ' ';
+        buf += label;
+        int remaining = faceW - pad - (int)label.length();
+        for (int p = 0; p < remaining; p++) buf += ' ';
+        buf += "\033[0m";
+    }
+    buf += "\n";
+
+    outLines = charRows + 1; // face rows + name row
+    return buf;
+}
 
 // ── Byte access helpers ──
 
@@ -660,9 +887,6 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames);
     int totalMs = (int)((double)totalFrames / decoder.outputSampleRate * 1000);
 
-    printf("  Playing (%d:%02d) - press 'q' to stop\n\n",
-           totalMs / 60000, (totalMs % 60000) / 1000);
-
     // Set terminal to raw mode for non-blocking key read
     struct termios oldt, newt;
     tcgetattr(STDIN_FILENO, &oldt);
@@ -672,17 +896,22 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     newt.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSANOW, &newt);
 
+    // Hide cursor
+    printf("\033[?25l");
+
+    bool hasFaces = vox.charas.size() > 1 && !g_faces.empty();
+    int faceLines = 0;
+    int scanlineY = 0;
+
     g_stopPlayback = false;
     std::string lastCaption;
-    std::string lastSpeaker;
+    int lastActiveTrack = -1;
+    int frameCounter = 0;
 
     while (g_running && !g_stopPlayback) {
-        // Check for keypress
         char ch;
         if (read(STDIN_FILENO, &ch, 1) == 1) {
-            if (ch == 'q' || ch == 'Q' || ch == 27) { // q or ESC
-                break;
-            }
+            if (ch == 'q' || ch == 'Q' || ch == 27) break;
         }
 
         ma_uint64 cursor;
@@ -691,16 +920,16 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
 
         if (posMs >= totalMs) break;
 
-        std::string speaker;
+        // Find current active track
+        int activeTrack = -1;
         for (auto &tc : trackChanges) {
             if (posMs >= tc.timeMs && posMs <= tc.timeMs + tc.durationMs) {
-                int idx = tc.index - 1;
-                if (idx >= 0 && idx < (int)vox.charas.size())
-                    speaker = vox.charas[idx];
+                activeTrack = tc.index;
                 break;
             }
         }
 
+        // Find current caption
         std::string caption;
         for (auto &c : captions) {
             if (posMs >= c.timeMs && posMs <= c.timeMs + c.durationMs) {
@@ -709,23 +938,61 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
             }
         }
 
-        if (caption != lastCaption || speaker != lastSpeaker) {
-            printf("\r\033[K");
+        // Redraw faces on every frame (scanline animates), or when active track/caption changes
+        bool needRedraw = hasFaces && (frameCounter % 2 == 0); // animate scanline every other frame
+        bool captionChanged = (caption != lastCaption || activeTrack != lastActiveTrack);
+
+        if (needRedraw || captionChanged) {
+            // Move cursor to top of our drawing area
+            if (faceLines > 0 || !lastCaption.empty()) {
+                // Move up to overwrite previous output
+                int linesToClear = faceLines + 3; // faces + time + caption + blank
+                printf("\033[%dA", linesToClear);
+            }
+
+            if (hasFaces) {
+                int lines = 0;
+                std::string faceStr = renderFaces(vox.charas, activeTrack, scanlineY, lines);
+                faceLines = lines;
+                printf("%s", faceStr.c_str());
+                scanlineY += 2; // advance scanline
+            }
+
+            // Time bar
+            int barW = std::min(40, getTermWidth() - 20);
+            int filled = totalMs > 0 ? (int)((double)posMs / totalMs * barW) : 0;
+            printf("\n  \033[32m%d:%02d\033[0m ", posMs / 60000, (posMs % 60000) / 1000);
+            printf("\033[90m[");
+            for (int i = 0; i < barW; i++)
+                printf(i < filled ? "\033[32m━" : "\033[90m─");
+            printf("\033[90m]\033[0m ");
+            printf("\033[90m%d:%02d\033[0m\n", totalMs / 60000, (totalMs % 60000) / 1000);
+
+            // Caption
+            printf("\033[K");
             if (!caption.empty()) {
+                std::string speaker;
+                int idx = activeTrack - 1;
+                if (idx >= 0 && idx < (int)vox.charas.size())
+                    speaker = vox.charas[idx];
                 if (!speaker.empty())
-                    printf("  [%s] %s", speaker.c_str(), caption.c_str());
+                    printf("  \033[1;32m[%s]\033[0m %s", speaker.c_str(), caption.c_str());
                 else
                     printf("  %s", caption.c_str());
             }
+            printf("\n");
+
             fflush(stdout);
             lastCaption = caption;
-            lastSpeaker = speaker;
+            lastActiveTrack = activeTrack;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        frameCounter++;
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
     }
 
-    printf("\r\033[K\n");
+    // Show cursor, reset
+    printf("\033[?25h\033[0m\n");
     tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
 
     ma_device_uninit(&device);
@@ -902,6 +1169,7 @@ static void printUsage(const char *prog) {
     printf("  --lang2               Show lang2 captions\n");
     printf("  --bank <n>            Play bank #n directly (archive mode)\n");
     printf("  --list                List all banks (archive mode)\n");
+    printf("  --faces <dir>         Path to face PNG directory\n");
     printf("  --export-wav <path>   Export audio to WAV file\n");
     printf("  --export-srt <path>   Export subtitles to SRT file\n");
     printf("  --no-play             Don't play audio (just export)\n");
@@ -923,6 +1191,7 @@ int main(int argc, char *argv[]) {
 
     std::string inputPath = argv[1];
     std::string exportWavPath, exportSrtPath;
+    std::string facesDir;
     bool useLang1 = false, useLang2 = false;
     bool noPlay = false, infoOnly = false;
     bool listBanks = false;
@@ -934,6 +1203,7 @@ int main(int argc, char *argv[]) {
         else if (arg == "--lang2") useLang2 = true;
         else if (arg == "--export-wav" && i + 1 < argc) exportWavPath = argv[++i];
         else if (arg == "--export-srt" && i + 1 < argc) exportSrtPath = argv[++i];
+        else if (arg == "--faces" && i + 1 < argc) facesDir = argv[++i];
         else if (arg == "--no-play") noPlay = true;
         else if (arg == "--info") infoOnly = true;
         else if (arg == "--list") listBanks = true;
@@ -946,6 +1216,16 @@ int main(int argc, char *argv[]) {
     }
 
     signal(SIGINT, signalHandler);
+
+    // Load face images
+    if (!facesDir.empty()) {
+        g_facesDir = facesDir;
+    } else {
+        g_facesDir = findFacesDir(inputPath);
+    }
+    if (!g_facesDir.empty()) {
+        loadAllFaces();
+    }
 
     // ── Archive mode ──
     if (isArchive(inputPath)) {
@@ -1023,6 +1303,7 @@ int main(int argc, char *argv[]) {
                     printf("Exported SRT: %s\n", exportSrtPath.c_str());
             }
             if (!noPlay && !infoOnly) {
+                clearScreen();
                 playVox(vox, useLang1, useLang2);
             }
             return 0;
@@ -1064,6 +1345,7 @@ int main(int argc, char *argv[]) {
 
     if (infoOnly || noPlay) return 0;
 
+    clearScreen();
     playVox(vox, useLang1, useLang2);
     return 0;
 }

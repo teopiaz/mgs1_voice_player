@@ -1,5 +1,5 @@
 CXX = c++
-CXXFLAGS = -std=c++17 -O2 -Wall
+CXXFLAGS = -std=c++17 -O2 -Wall -Wno-unused-function
 LDFLAGS =
 
 UNAME_S := $(shell uname -s)
