@@ -388,7 +388,8 @@ static void initMouthTextures() {
     for (auto &gf : g_gameFaces) {
         if (gf.mappedName.empty()) continue;
         // Mouth open texture
-        if (gf.mouth1.width > 0 && gf.mouth1.height > 0) {
+        if (gf.mouth1.width > 0 && gf.mouth1.height > 0 &&
+            (int)gf.mouth1.pixels.size() >= gf.mouth1.width * gf.mouth1.height * 3) {
             SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
                 (void*)gf.mouth1.pixels.data(), gf.mouth1.width, gf.mouth1.height,
                 24, gf.mouth1.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
@@ -404,7 +405,8 @@ static void initMouthTextures() {
                                                    gf.mouth1.width, gf.mouth1.height};
         }
         // Mouth closed texture
-        if (gf.mouth0.width > 0 && gf.mouth0.height > 0) {
+        if (gf.mouth0.width > 0 && gf.mouth0.height > 0 &&
+            (int)gf.mouth0.pixels.size() >= gf.mouth0.width * gf.mouth0.height * 3) {
             SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
                 (void*)gf.mouth0.pixels.data(), gf.mouth0.width, gf.mouth0.height,
                 24, gf.mouth0.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
@@ -2080,24 +2082,51 @@ static void sdlFaceMapper() {
         entries.push_back(fe);
     }
 
-    int selectedFace = -1; // index in entries
+    int selectedFace = -1;
+    int scrollPage = 0;
 
     bool running = true;
     while (running && g_running) {
+        // Layout calculation (needed for both input and render)
+        int winW, winH;
+        SDL_GetWindowSize(g_window, &winW, &winH);
+        int cols = 8;
+        int pad = 8;
+        int headerH = 20;
+        int footerH = 60;
+        int thumbW = (winW - pad * (cols + 1)) / cols;
+        int thumbH = (int)(thumbW * 89.0 / 52.0);
+        int cellH = thumbH + 22 + pad;
+        int gridH = winH - headerH - footerH;
+        int rows = std::max(1, gridH / cellH);
+        int perPage = rows * cols;
+        int totalPages = ((int)entries.size() + perPage - 1) / perPage;
+        int pageStart = scrollPage * perPage;
+        int pageEnd = std::min((int)entries.size(), pageStart + perPage);
+
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) { running = false; g_running = false; break; }
             if (ev.type == SDL_KEYDOWN) {
                 auto sym = ev.key.keysym.sym;
+                auto sc = ev.key.keysym.scancode;
                 if (sym == SDLK_q) { running = false; break; }
                 if (sym == SDLK_s) {
                     saveFaceMapping("face_mapping.txt");
+                    fprintf(stderr, "Saved face_mapping.txt\n");
                 }
-                // Number keys 1-9,0 map to charNames[0..9]
+                // Page navigation
+                if (sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_PAGEDOWN) {
+                    if (scrollPage < totalPages - 1) scrollPage++;
+                }
+                if (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_PAGEUP) {
+                    if (scrollPage > 0) scrollPage--;
+                }
+
+                // Assign character
                 int charIdx = -1;
                 if (sym >= SDLK_1 && sym <= SDLK_9) charIdx = sym - SDLK_1;
                 else if (sym == SDLK_0) charIdx = 9;
-                // Also support a-c for indices 10-12
                 else if (sym == SDLK_a) charIdx = 10;
                 else if (sym == SDLK_b) charIdx = 11;
                 else if (sym == SDLK_c) charIdx = 12;
@@ -2107,14 +2136,12 @@ static void sdlFaceMapper() {
                     std::string name = charNames[charIdx];
                     g_faceMapping[code] = name;
                     entries[selectedFace].mappedName = name;
-                    // Update the GameFace too
                     for (auto &gf : g_gameFaces) {
                         if (gf.code == code) { gf.mappedName = name; break; }
                     }
                     fprintf(stderr, "Mapped 0x%04x -> %s\n", code, name.c_str());
                 }
                 if (sym == SDLK_u && selectedFace >= 0 && selectedFace < (int)entries.size()) {
-                    // Unmap
                     uint16_t code = entries[selectedFace].code;
                     g_faceMapping.erase(code);
                     entries[selectedFace].mappedName.clear();
@@ -2124,23 +2151,13 @@ static void sdlFaceMapper() {
                 }
             }
             if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                // Will be checked in render loop based on face rects
                 int mx = ev.button.x, my = ev.button.y;
-                // Check which face was clicked
-                int winW, winH;
-                SDL_GetWindowSize(g_window, &winW, &winH);
-                int cols = 8;
-                int pad = 6;
-                int headerH = 30;
-                int thumbW = (winW - pad * (cols + 1)) / cols;
-                int thumbH = (int)(thumbW * 89.0 / 52.0);
-                int labelH = 12;
-
-                for (int i = 0; i < (int)entries.size(); i++) {
-                    int col = i % cols;
-                    int row = i / cols;
+                for (int i = pageStart; i < pageEnd; i++) {
+                    int vi = i - pageStart;
+                    int col = vi % cols;
+                    int row = vi / cols;
                     int fx = pad + col * (thumbW + pad);
-                    int fy = headerH + row * (thumbH + labelH + pad * 2);
+                    int fy = headerH + row * cellH;
                     if (mx >= fx && mx < fx + thumbW && my >= fy && my < fy + thumbH) {
                         selectedFace = i;
                         break;
@@ -2151,29 +2168,23 @@ static void sdlFaceMapper() {
         if (!running) break;
 
         // Render
-        int winW, winH;
-        SDL_GetWindowSize(g_window, &winW, &winH);
-
         SDL_SetRenderDrawColor(g_renderer, 6, 12, 6, 255);
         SDL_RenderClear(g_renderer);
 
-        int cols = 8;
-        int pad = 6;
-        int headerH = 30;
-        int thumbW = (winW - pad * (cols + 1)) / cols;
-        int thumbH = (int)(thumbW * 89.0 / 52.0);
-        int labelH = 12;
+        // Title with page info
+        char titleBuf[128];
+        snprintf(titleBuf, sizeof(titleBuf),
+                 "FACE MAPPER  --  Page %d/%d (%zu faces)  [Left/Right to page]",
+                 scrollPage + 1, totalPages, entries.size());
+        sdlDrawText(g_renderer, pad, 4, titleBuf, {80, 200, 120, 255}, 1);
 
-        // Title
-        sdlDrawText(g_renderer, pad, 4, "FACE MAPPER - Click face, press key to assign",
-                    {80, 200, 120, 255}, 1);
-
-        // Draw face grid
-        for (int i = 0; i < (int)entries.size(); i++) {
-            int col = i % cols;
-            int row = i / cols;
+        // Draw face grid (current page only)
+        for (int i = pageStart; i < pageEnd; i++) {
+            int vi = i - pageStart;
+            int col = vi % cols;
+            int row = vi / cols;
             int fx = pad + col * (thumbW + pad);
-            int fy = headerH + row * (thumbH + labelH + pad * 2);
+            int fy = headerH + row * cellH;
 
             // Selection highlight
             if (i == selectedFace) {
@@ -2189,39 +2200,40 @@ static void sdlFaceMapper() {
             SDL_SetTextureColorMod(entries[i].tex, 140, 255, 190);
             SDL_RenderCopy(g_renderer, entries[i].tex, NULL, &dst);
 
-            // Code label above
+            // Code label
             char codeBuf[16];
             snprintf(codeBuf, sizeof(codeBuf), "0x%04x", entries[i].code);
-            sdlDrawText(g_renderer, fx, fy + thumbH + 1, codeBuf, {50, 100, 60, 255}, 1);
+            sdlDrawText(g_renderer, fx, fy + thumbH + 2, codeBuf, {50, 100, 60, 255}, 1);
 
-            // Mapped name (green if mapped)
+            // Mapped name
             if (!entries[i].mappedName.empty()) {
-                sdlDrawText(g_renderer, fx, fy + thumbH + 10, entries[i].mappedName.c_str(),
+                sdlDrawText(g_renderer, fx, fy + thumbH + 12, entries[i].mappedName.c_str(),
                             {50, 220, 80, 255}, 1);
             }
         }
 
-        // Bottom help area
-        int helpY = winH - 60;
+        // Footer
+        int helpY = winH - footerH + 4;
         SDL_SetRenderDrawColor(g_renderer, 25, 50, 30, 255);
-        SDL_Rect divider = {pad, helpY - 4, winW - pad * 2, 1};
+        SDL_Rect divider = {pad, helpY - 6, winW - pad * 2, 1};
         SDL_RenderFillRect(g_renderer, &divider);
 
-        // Character name legend
-        char legend1[256], legend2[256];
-        snprintf(legend1, sizeof(legend1),
-                 "1=%s 2=%s 3=%s 4=%s 5=%s 6=%s 7=%s",
-                 charNames[0], charNames[1], charNames[2], charNames[3],
-                 charNames[4], charNames[5], charNames[6]);
-        snprintf(legend2, sizeof(legend2),
-                 "8=%s 9=%s 0=%s A=%s B=%s C=%s",
-                 charNames[7], charNames[8], charNames[9],
-                 charNames[10], charNames[11], charNames[12]);
-        sdlDrawText(g_renderer, pad, helpY, legend1, {60, 140, 80, 255}, 1);
-        sdlDrawText(g_renderer, pad, helpY + 12, legend2, {60, 140, 80, 255}, 1);
-
+        sdlDrawText(g_renderer, pad, helpY,
+                    "1=SNAKE 2=CAMPBELL 3=NAOMI 4=MEYLING 5=NASTASHA 6=OTACON 7=MERYL",
+                    {60, 140, 80, 255}, 1);
+        sdlDrawText(g_renderer, pad, helpY + 12,
+                    "8=NINJA 9=MILLER 0=WOLF A=NOISY B=JIMHOUSEMA C=LIQUID",
+                    {60, 140, 80, 255}, 1);
         sdlDrawText(g_renderer, pad, helpY + 28,
-                    "S=Save  U=Unmap  Q=Quit", {40, 100, 55, 255}, 1);
+                    "Click face + press key to assign  S=Save  U=Unmap  Q=Quit",
+                    {40, 100, 55, 255}, 1);
+
+        char mappedBuf[64];
+        int mappedCount = 0;
+        for (auto &e : entries) if (!e.mappedName.empty()) mappedCount++;
+        snprintf(mappedBuf, sizeof(mappedBuf), "%d/%zu mapped", mappedCount, entries.size());
+        int mw = sdlTextWidth(mappedBuf, 1);
+        sdlDrawText(g_renderer, winW - pad - mw, helpY + 28, mappedBuf, {50, 100, 60, 255}, 1);
 
         SDL_RenderPresent(g_renderer);
         std::this_thread::sleep_for(std::chrono::milliseconds(33));
@@ -2317,7 +2329,7 @@ int main(int argc, char *argv[]) {
         loadAllFaces();
     }
 
-    // Load FACE.DAT
+    // Load FACE.DAT (from explicit path, filesystem, or disc image)
     if (!faceDatArg.empty()) {
         g_faceDatPath = faceDatArg;
     } else {
@@ -2325,6 +2337,30 @@ int main(int argc, char *argv[]) {
     }
     if (!g_faceDatPath.empty()) {
         parseFaceDatFile(g_faceDatPath);
+    }
+
+    // If input is a disc image and FACE.DAT not yet loaded, extract from disc
+    if (g_gameFaces.empty() && isDiscImage(inputPath)) {
+        std::string binPath = inputPath;
+        std::string upperPath = inputPath;
+        std::transform(upperPath.begin(), upperPath.end(), upperPath.begin(), ::toupper);
+        if (upperPath.size() >= 4 && upperPath.substr(upperPath.size() - 4) == ".CUE")
+            binPath = parseCueFile(inputPath);
+        if (!binPath.empty()) {
+            DiscImage disc;
+            disc.fp = fopen(binPath.c_str(), "rb");
+            if (disc.fp && discDetectFormat(disc)) {
+                auto faceDatFile = discFindFile(disc, "MGS/FACE.DAT");
+                if (faceDatFile.size > 0) {
+                    fprintf(stderr, "Loading FACE.DAT from disc...\n");
+                    auto faceDatData = discReadFile(disc, faceDatFile);
+                    parseFaceDat(faceDatData);
+                }
+                fclose(disc.fp);
+            } else if (disc.fp) {
+                fclose(disc.fp);
+            }
+        }
     }
 
     // Load face mapping
@@ -2341,12 +2377,11 @@ int main(int argc, char *argv[]) {
     // --map-faces mode
     if (mapFaces) {
         if (g_gameFaces.empty()) {
-            fprintf(stderr, "No FACE.DAT loaded. Use --face-dat <path> to specify.\n");
+            fprintf(stderr, "No FACE.DAT loaded. Provide a disc image or use --face-dat <path>.\n");
             return 1;
         }
         initSDL();
         sdlFaceMapper();
-        // After mapping, re-apply and proceed
         applyFaceMapping();
         cleanupSDL();
         return 0;
