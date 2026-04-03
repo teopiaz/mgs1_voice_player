@@ -481,7 +481,7 @@ static bool parseVoxBuffer(const std::vector<uint8_t> &data, const std::string &
     std::vector<uint8_t> vagData, vagData2;
     std::vector<TrackChange> voiceTrackChanges, radioTrackChanges;
     std::vector<Caption> voiceCaptions, radioCaptions;
-    int trackDuration = 0;
+    int voiceTrackDur = 0, radioTrackDur = 0;
 
     for (size_t i = 0; i < data.size(); ) {
         if (i + 2 >= data.size()) break;
@@ -516,13 +516,13 @@ static bool parseVoxBuffer(const std::vector<uint8_t> &data, const std::string &
             }
             break;
         case VoxCodes::Lang1Captions: {
-            auto tc = readLips(data, i, trackDuration, vox.sampleRate, vox.charas);
+            auto tc = readLips(data, i, voiceTrackDur, vox.sampleRate, vox.charas);
             voiceTrackChanges.insert(voiceTrackChanges.end(), tc.begin(), tc.end());
             auto caps = readCaptions(data, i, vox.sampleRate);
             voiceCaptions.insert(voiceCaptions.end(), caps.begin(), caps.end());
         } break;
         case VoxCodes::Lang2Captions: {
-            auto tc = readLips(data, i, trackDuration, vox.sampleRate, vox.charas);
+            auto tc = readLips(data, i, radioTrackDur, vox.sampleRate, vox.charas);
             radioTrackChanges.insert(radioTrackChanges.end(), tc.begin(), tc.end());
             auto caps = readCaptions(data, i, vox.sampleRate);
             radioCaptions.insert(radioCaptions.end(), caps.begin(), caps.end());
@@ -911,25 +911,62 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
     int framedW = faceW + border * 2;
     int framedH = faceH + border * 2;
 
-    // Collect available faces (max 2 for codec layout)
-    std::vector<std::string> faceNames;
-    for (auto &name : vox.charas)
-        if (faceTextures.count(name)) faceNames.push_back(name);
+    // Determine which two faces to show:
+    // Right side = SNAKE (always), Left side = current speaker (or first non-SNAKE)
+    std::string rightFace = "SNAKE";
+    std::string leftFace;
+
+    // Find the active speaker's name
+    std::string activeSpeaker;
+    if (activeTrack >= 1 && activeTrack <= (int)vox.charas.size())
+        activeSpeaker = vox.charas[activeTrack - 1];
+
+    if (!activeSpeaker.empty() && activeSpeaker != "SNAKE" && faceTextures.count(activeSpeaker))
+        leftFace = activeSpeaker;
+
+    // Fallback: first non-SNAKE character
+    if (leftFace.empty()) {
+        for (auto &name : vox.charas) {
+            if (name != "SNAKE" && faceTextures.count(name)) {
+                leftFace = name;
+                break;
+            }
+        }
+    }
+
+    // If there's only SNAKE, show just one face
+    bool hasTwoFaces = !leftFace.empty() && faceTextures.count(rightFace);
+    bool leftIsActive = (leftFace == activeSpeaker);
+    bool rightIsActive = (rightFace == activeSpeaker);
+
+    // Build the two face slots: [0]=left, [1]=right
+    struct FaceSlot { std::string name; bool active; };
+    std::vector<FaceSlot> slots;
+    if (hasTwoFaces) {
+        slots.push_back({leftFace, leftIsActive});
+        slots.push_back({rightFace, rightIsActive});
+    } else if (faceTextures.count(rightFace)) {
+        slots.push_back({rightFace, rightIsActive});
+    } else if (!leftFace.empty()) {
+        slots.push_back({leftFace, leftIsActive});
+    }
+
+    int numSlots = (int)slots.size();
 
     // Center gap for frequency display
     int innerW = winW - marginX * 2;
-    int centerGap = (faceNames.size() >= 2) ? innerW - framedW * 2 : 0;
+    int centerGap = (numSlots >= 2) ? innerW - framedW * 2 : 0;
 
     // Face positions
     int faceBaseX = marginX;
     int faceBaseY = marginY + facePadY;
 
     // Draw faces
-    for (int fi = 0; fi < (int)faceNames.size() && fi < 2; fi++) {
-        auto it = faceTextures.find(faceNames[fi]);
+    for (int fi = 0; fi < numSlots; fi++) {
+        auto it = faceTextures.find(slots[fi].name);
         if (it == faceTextures.end()) continue;
 
-        bool isActive = (fi + 1 == activeTrack);
+        bool isActive = slots[fi].active;
         int fx = (fi == 0) ? faceBaseX : faceBaseX + framedW + centerGap;
         int fy = faceBaseY;
 
@@ -979,7 +1016,7 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
     }
 
     // ── Frequency display panel (centered between faces) ──
-    if (faceNames.size() >= 2 && centerGap > 40) {
+    if (numSlots >= 2 && centerGap > 40) {
         int freqX = faceBaseX + framedW + 12;
         int freqW = centerGap - 24;
         int freqCenterY = faceBaseY + framedH / 2;
@@ -1147,13 +1184,11 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
         int posMs = (int)((double)cursor / decoder.outputSampleRate * 1000);
         if (posMs >= totalMs) break;
 
-        // Find active track and caption
+        // Find active track: last track change that started before current time
         int activeTrack = -1;
         for (auto &tc : trackChanges) {
-            if (posMs >= tc.timeMs && posMs <= tc.timeMs + tc.durationMs) {
+            if (posMs >= tc.timeMs)
                 activeTrack = tc.index;
-                break;
-            }
         }
         std::string caption;
         for (auto &c : captions) {
