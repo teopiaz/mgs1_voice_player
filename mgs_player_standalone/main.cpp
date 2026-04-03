@@ -32,6 +32,7 @@
 #include <atomic>
 #include <csignal>
 #include <map>
+#include <set>
 #include <unistd.h>
 
 // ── Face image data ──
@@ -61,9 +62,16 @@ struct GameFace {
     std::string mappedName; // character name (from mapping file)
 };
 
-static std::vector<GameFace> g_gameFaces;
+static std::vector<GameFace> g_gameFaces; // flat list (all groups, deduped for mapping UI)
 static std::map<uint16_t, std::string> g_faceMapping; // code -> character name
 static std::string g_faceDatPath;
+
+// Face groups for per-conversation face selection
+struct FaceGroup {
+    std::vector<GameFace> faces;
+    std::set<std::string> charNames; // mapped character names in this group
+};
+static std::vector<FaceGroup> g_faceGroups;
 
 // Mouth/eye overlay textures (keyed by FACE.DAT face code for per-conversation variants)
 static std::map<uint16_t, SDL_Texture*> g_mouthOpenTextures;   // mouth[1] = wide open
@@ -111,6 +119,7 @@ static FaceImage spriteToFaceImage(const FaceSprite &sp) {
 
 static void parseFaceDat(const std::vector<uint8_t> &data) {
     g_gameFaces.clear();
+    g_faceGroups.clear();
     size_t pos = 0;
     size_t fileSize = data.size();
     std::map<uint16_t, bool> seen;
@@ -132,6 +141,7 @@ static void parseFaceDat(const std::vector<uint8_t> &data) {
         }
 
         size_t animBase = groupStart + 4; // base for anim_offset
+        FaceGroup currentGroup;
 
         for (uint32_t i = 0; i < faceCount; i++) {
             auto &fh = headers[i];
@@ -204,9 +214,17 @@ static void parseFaceDat(const std::vector<uint8_t> &data) {
                 }
             }
 
-            seen[fh.code] = true;
-            g_gameFaces.push_back(std::move(gf));
+            // Add to current group (always, even if seen before in another group)
+            currentGroup.faces.push_back(gf);
+
+            // Add to flat list only if not seen (for mapping UI)
+            if (!seen[fh.code]) {
+                seen[fh.code] = true;
+                g_gameFaces.push_back(std::move(gf));
+            }
         }
+
+        g_faceGroups.push_back(std::move(currentGroup));
 
         // Advance to next group: end = groupStart + 4 + last.animOff + last.size, aligned to 2048
         auto &last = headers[faceCount - 1];
@@ -217,7 +235,8 @@ static void parseFaceDat(const std::vector<uint8_t> &data) {
         pos = groupEnd;
     }
 
-    fprintf(stderr, "FACE.DAT: extracted %zu faces\n", g_gameFaces.size());
+    fprintf(stderr, "FACE.DAT: extracted %zu faces in %zu groups\n",
+            g_gameFaces.size(), g_faceGroups.size());
 }
 
 static bool parseFaceDatFile(const std::string &path) {
@@ -306,6 +325,45 @@ static void applyFaceMapping() {
                 g_faces[it->second] = gf.base;
                 g_activeFaceCode[it->second] = gf.code;
             }
+        }
+    }
+}
+
+// Select the best face group for a conversation's character set
+// Updates g_faces and g_activeFaceCode with the group's face variants
+static void selectFaceGroup(const std::vector<std::string> &charas) {
+    if (g_faceGroups.empty() || g_faceMapping.empty()) return;
+
+    // Build character name sets for each group (using the mapping)
+    int bestGroup = -1;
+    int bestScore = -1;
+    for (int gi = 0; gi < (int)g_faceGroups.size(); gi++) {
+        std::set<std::string> groupChars;
+        for (auto &gf : g_faceGroups[gi].faces) {
+            auto it = g_faceMapping.find(gf.code);
+            if (it != g_faceMapping.end()) groupChars.insert(it->second);
+        }
+        // Score: count how many of the conversation's characters are in this group
+        int score = 0;
+        for (auto &c : charas) {
+            if (groupChars.count(c)) score++;
+        }
+        // Prefer groups that match all characters; tiebreak by having fewer extras
+        if (score > bestScore || (score == bestScore && bestGroup >= 0 &&
+            groupChars.size() < g_faceGroups[bestGroup].faces.size())) {
+            bestScore = score;
+            bestGroup = gi;
+        }
+    }
+
+    if (bestGroup < 0) return;
+
+    // Update g_faces and g_activeFaceCode from the selected group
+    for (auto &gf : g_faceGroups[bestGroup].faces) {
+        auto it = g_faceMapping.find(gf.code);
+        if (it != g_faceMapping.end()) {
+            g_faces[it->second] = gf.base;
+            g_activeFaceCode[it->second] = gf.code;
         }
     }
 }
@@ -1569,6 +1627,25 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
     auto &captions = pickLang1 ? vox.captionsLang1 : vox.captionsLang2;
     auto &trackChanges = pickLang1 ? vox.trackChangesLang1 : vox.trackChangesLang2;
     auto &lipFrames = pickLang1 ? vox.lipFramesLang1 : vox.lipFramesLang2;
+
+    // Select best face group for this conversation's characters and refresh textures
+    if (!g_faceGroups.empty()) {
+        selectFaceGroup(vox.charas);
+        // Refresh SDL face textures with the new face images
+        for (auto &[name, tex] : g_faceTextures) SDL_DestroyTexture(tex);
+        g_faceTextures.clear();
+        initFaceTextures();
+        // Refresh mouth/eye overlay textures
+        for (auto &[code, tex] : g_mouthOpenTextures) SDL_DestroyTexture(tex);
+        g_mouthOpenTextures.clear();
+        for (auto &[code, tex] : g_mouthClosedTextures) SDL_DestroyTexture(tex);
+        g_mouthClosedTextures.clear();
+        for (auto &[code, tex] : g_eyeBlinkTextures) SDL_DestroyTexture(tex);
+        g_eyeBlinkTextures.clear();
+        g_mouthOverlayInfo.clear();
+        g_eyeOverlayInfo.clear();
+        initMouthTextures();
+    }
 
     // Init audio
     ma_decoder decoder;
