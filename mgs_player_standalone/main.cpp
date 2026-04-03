@@ -992,6 +992,29 @@ static int sdlTextWidth(const char *text, int scale = 2) {
 }
 
 // SDL2 codec screen renderer
+// Helper: draw a thick double-border rectangle (like the original codec frames)
+static void sdlDrawDoubleBorder(SDL_Renderer *r, int x, int y, int w, int h,
+                                uint8_t rr, uint8_t gg, uint8_t bb) {
+    // Outer border (3px)
+    SDL_SetRenderDrawColor(r, rr, gg, bb, 255);
+    for (int i = 0; i < 3; i++) {
+        SDL_Rect rc = {x + i, y + i, w - i * 2, h - i * 2};
+        SDL_RenderDrawRect(r, &rc);
+    }
+    // 2px gap (dark)
+    SDL_SetRenderDrawColor(r, 10, 18, 10, 255);
+    for (int i = 3; i < 5; i++) {
+        SDL_Rect rc = {x + i, y + i, w - i * 2, h - i * 2};
+        SDL_RenderDrawRect(r, &rc);
+    }
+    // Inner border (2px, slightly brighter)
+    SDL_SetRenderDrawColor(r, rr + 20, gg + 20, bb + 20, 255);
+    for (int i = 5; i < 7; i++) {
+        SDL_Rect rc = {x + i, y + i, w - i * 2, h - i * 2};
+        SDL_RenderDrawRect(r, &rc);
+    }
+}
+
 static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 const VoxData &vox,
                                 const std::map<std::string, SDL_Texture*> &faceTextures,
@@ -1000,144 +1023,166 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
     int winW, winH;
     SDL_GetWindowSize(window, &winW, &winH);
 
-    // Dark green-black background
-    SDL_SetRenderDrawColor(renderer, 8, 16, 8, 255);
+    // Dark background
+    SDL_SetRenderDrawColor(renderer, 6, 12, 6, 255);
     SDL_RenderClear(renderer);
 
-    // Layout
+    // Layout constants
     int faceScale = 3;
-    int faceW = 52 * faceScale;
-    int faceH = 89 * faceScale;
-    int borderW = 2;
-    int faceGap = 20;
+    int faceW = 52 * faceScale;  // 156
+    int faceH = 89 * faceScale;  // 267
+    int border = 7;              // total border thickness
+    int framedW = faceW + border * 2;
+    int framedH = faceH + border * 2;
 
-    int numFaces = 0;
+    // Collect available faces (max 2 for codec layout, like original)
     std::vector<std::string> faceNames;
     for (auto &name : vox.charas) {
-        if (faceTextures.count(name)) {
-            faceNames.push_back(name);
-            numFaces++;
-        }
+        if (faceTextures.count(name)) faceNames.push_back(name);
     }
-    if (numFaces == 0) numFaces = 1; // avoid /0
 
-    int totalFaceW = numFaces * (faceW + borderW * 2) + (numFaces - 1) * faceGap;
-    int faceStartX = (winW - totalFaceW) / 2;
-    int faceStartY = 20;
+    // Codec panel area
+    int centerGap = 140; // space for frequency display between faces
+    int panelW, panelX, panelY;
+    if (faceNames.size() >= 2) {
+        panelW = framedW * 2 + centerGap;
+    } else {
+        panelW = framedW;
+        centerGap = 0;
+    }
+    panelX = (winW - panelW) / 2;
+    panelY = 15;
 
-    // Draw each face
-    for (int fi = 0; fi < (int)faceNames.size(); fi++) {
+    // Draw faces
+    for (int fi = 0; fi < (int)faceNames.size() && fi < 2; fi++) {
         auto it = faceTextures.find(faceNames[fi]);
         if (it == faceTextures.end()) continue;
 
         bool isActive = (fi + 1 == activeTrack);
-        int fx = faceStartX + fi * (faceW + borderW * 2 + faceGap);
-        int fy = faceStartY;
+        int fx, fy = panelY;
 
-        // Green border
-        SDL_Color borderCol = isActive ? SDL_Color{80, 200, 120, 255} : SDL_Color{40, 60, 40, 255};
-        SDL_SetRenderDrawColor(renderer, borderCol.r, borderCol.g, borderCol.b, 255);
-        SDL_Rect borderRect = {fx, fy, faceW + borderW * 2, faceH + borderW * 2};
-        SDL_RenderDrawRect(renderer, &borderRect);
-        SDL_Rect borderRect2 = {fx + 1, fy + 1, faceW + borderW * 2 - 2, faceH + borderW * 2 - 2};
-        SDL_RenderDrawRect(renderer, &borderRect2);
+        if (faceNames.size() >= 2) {
+            fx = (fi == 0) ? panelX : panelX + framedW + centerGap;
+        } else {
+            fx = panelX;
+        }
+
+        // Double-border frame
+        uint8_t br = isActive ? 50 : 25, bg = isActive ? 130 : 55, bb = isActive ? 70 : 30;
+        sdlDrawDoubleBorder(renderer, fx, fy, framedW, framedH, br, bg, bb);
+
+        // Face fill background (very dark green)
+        SDL_SetRenderDrawColor(renderer, 4, 10, 4, 255);
+        SDL_Rect fillRect = {fx + border, fy + border, faceW, faceH};
+        SDL_RenderFillRect(renderer, &fillRect);
 
         // Face texture
-        SDL_Rect dst = {fx + borderW, fy + borderW, faceW, faceH};
+        SDL_Rect dst = {fx + border, fy + border, faceW, faceH};
         SDL_Texture *tex = it->second;
-
-        if (isActive) {
-            // Bright green tint
-            SDL_SetTextureColorMod(tex, 150, 255, 200);
-        } else {
-            // Dim gray
-            SDL_SetTextureColorMod(tex, 80, 80, 80);
-        }
+        if (isActive)
+            SDL_SetTextureColorMod(tex, 140, 255, 190);
+        else
+            SDL_SetTextureColorMod(tex, 60, 70, 60);
         SDL_RenderCopy(renderer, tex, NULL, &dst);
 
-        // Scanline sweep (semi-transparent bright bands over the face)
+        // Scanline sweep bands (only on active face)
         if (isActive) {
             SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_ADD);
-            int bandH = faceH / 8;
+            int bandH = faceH / 7;
             int stagger = (fi % 2) * (faceH / 3);
             for (int b = 0; b < 3; b++) {
-                int bandY = (scanlineY * 3 + stagger + b * faceH / 3) % faceH;
+                int bandPos = (scanlineY * 3 + stagger + b * faceH / 3) % faceH;
                 for (int dy = 0; dy < bandH; dy++) {
-                    int alpha = (int)(35.0 * (1.0 - (double)dy / bandH));
-                    SDL_SetRenderDrawColor(renderer, 60, 140, 80, alpha);
-                    SDL_Rect line = {fx + borderW, fy + borderW + bandY + dy, faceW, 1};
+                    int alpha = (int)(30.0 * (1.0 - (double)dy / bandH));
+                    SDL_SetRenderDrawColor(renderer, 40, 120, 60, alpha);
+                    SDL_Rect line = {fx + border, fy + border + bandPos + dy, faceW, 1};
                     SDL_RenderFillRect(renderer, &line);
                 }
             }
             SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
         }
 
-        // CRT horizontal lines
+        // CRT scanlines (every other pixel row)
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(renderer, 0, 0, 0, isActive ? 30 : 50);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, isActive ? 35 : 55);
         for (int y = 0; y < faceH; y += 2) {
-            SDL_Rect line = {fx + borderW, fy + borderW + y, faceW, 1};
+            SDL_Rect line = {fx + border, fy + border + y, faceW, 1};
             SDL_RenderFillRect(renderer, &line);
         }
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
-
-        // Character name below face
-        SDL_Color nameCol = isActive ? SDL_Color{150, 255, 200, 255} : SDL_Color{80, 80, 80, 255};
-        int nameW = sdlTextWidth(faceNames[fi].c_str(), 2);
-        int nameX = fx + borderW + (faceW - nameW) / 2;
-        sdlDrawText(renderer, nameX, fy + borderW * 2 + faceH + 6, faceNames[fi].c_str(), nameCol, 2);
     }
 
-    // Caption box
-    int captionY = faceStartY + faceH + borderW * 2 + 36;
-    int captionBoxW = winW - 40;
-    int captionBoxX = 20;
+    // ── Frequency display panel (centered between faces) ──
+    if (faceNames.size() >= 2) {
+        int freqX = panelX + framedW + 8;
+        int freqW = centerGap - 16;
+        int freqY = panelY + framedH / 2 - 50;
 
-    // Caption border
-    SDL_SetRenderDrawColor(renderer, 40, 80, 50, 255);
-    SDL_Rect capBorder = {captionBoxX, captionY, captionBoxW, 60};
-    SDL_RenderDrawRect(renderer, &capBorder);
+        // "PTT" label
+        int pttW = sdlTextWidth("PTT", 1);
+        sdlDrawText(renderer, freqX + (freqW - pttW) / 2, freqY - 14, "PTT", {70, 130, 80, 255}, 1);
 
-    // Caption text
+        // Frequency panel background
+        SDL_SetRenderDrawColor(renderer, 12, 24, 14, 255);
+        SDL_Rect freqBg = {freqX, freqY, freqW, 40};
+        SDL_RenderFillRect(renderer, &freqBg);
+        // Panel border
+        SDL_SetRenderDrawColor(renderer, 40, 90, 50, 255);
+        SDL_RenderDrawRect(renderer, &freqBg);
+
+        // Frequency number (140.85 style)
+        char freqStr[16];
+        snprintf(freqStr, sizeof(freqStr), "%d:%02d", posMs / 60000, (posMs / 1000) % 60);
+        int freqTW = sdlTextWidth(freqStr, 2);
+        sdlDrawText(renderer, freqX + (freqW - freqTW) / 2, freqY + 8,
+                    freqStr, {160, 230, 180, 255}, 2);
+
+        // Left/right arrows
+        sdlDrawText(renderer, freqX + 4, freqY + 10, "<", {60, 110, 70, 255}, 2);
+        sdlDrawText(renderer, freqX + freqW - 20, freqY + 10, ">", {60, 110, 70, 255}, 2);
+
+        // "MEMORY" label
+        int memW = sdlTextWidth("MEMORY", 1);
+        sdlDrawText(renderer, freqX + (freqW - memW) / 2, freqY + 48, "MEMORY", {60, 110, 70, 255}, 1);
+
+        // Progress bar below frequency panel
+        int barY2 = freqY + 66;
+        SDL_SetRenderDrawColor(renderer, 25, 45, 30, 255);
+        SDL_Rect barBg2 = {freqX, barY2, freqW, 4};
+        SDL_RenderFillRect(renderer, &barBg2);
+        int filled = totalMs > 0 ? (int)((double)posMs / totalMs * freqW) : 0;
+        SDL_SetRenderDrawColor(renderer, 80, 190, 110, 255);
+        SDL_Rect barFill2 = {freqX, barY2, filled, 4};
+        SDL_RenderFillRect(renderer, &barFill2);
+    }
+
+    // ── Subtitle area (below codec panel) ──
+    int subtitleY = panelY + framedH + 20;
+
     if (!caption.empty()) {
-        // Speaker name
-        std::string displayText;
-        int idx = activeTrack - 1;
-        if (idx >= 0 && idx < (int)vox.charas.size())
-            displayText = "[" + vox.charas[idx] + "] ";
-        displayText += caption;
-        // Truncate to fit
-        int maxChars = (captionBoxW - 16) / 16;
-        if ((int)displayText.size() > maxChars)
-            displayText = displayText.substr(0, maxChars);
-        sdlDrawText(renderer, captionBoxX + 8, captionY + 8,
-                    displayText.c_str(), {180, 255, 210, 255}, 2);
+        // Caption text, centered, multi-line aware
+        std::string displayText = caption;
+        // Strip newlines, wrap manually
+        for (auto &c : displayText) if (c == '\n') c = ' ';
+
+        int maxChars = (winW - 60) / 16;
+        // Word-wrap
+        std::string wrapped;
+        int lineLen = 0;
+        for (size_t i = 0; i < displayText.size(); i++) {
+            wrapped += displayText[i];
+            lineLen++;
+            if (lineLen >= maxChars && displayText[i] == ' ') {
+                wrapped += '\n';
+                lineLen = 0;
+            }
+        }
+
+        int textW = sdlTextWidth(wrapped.c_str(), 2);
+        int textX = (winW - textW) / 2;
+        if (textX < 30) textX = 30;
+        sdlDrawText(renderer, textX, subtitleY, wrapped.c_str(), {200, 240, 210, 255}, 2);
     }
-
-    // Progress bar
-    int barY = captionY + 72;
-    int barX = captionBoxX;
-    int barW = captionBoxW;
-    int barH = 4;
-
-    // Time labels
-    char timeBuf[16];
-    snprintf(timeBuf, sizeof(timeBuf), "%d:%02d", posMs / 60000, (posMs % 60000) / 1000);
-    sdlDrawText(renderer, barX, barY - 2, timeBuf, {100, 180, 130, 255}, 1);
-    snprintf(timeBuf, sizeof(timeBuf), "%d:%02d", totalMs / 60000, (totalMs % 60000) / 1000);
-    int endW = sdlTextWidth(timeBuf, 1);
-    sdlDrawText(renderer, barX + barW - endW, barY - 2, timeBuf, {80, 80, 80, 255}, 1);
-
-    // Bar background
-    SDL_SetRenderDrawColor(renderer, 30, 50, 35, 255);
-    SDL_Rect barBg = {barX + 40, barY, barW - 80, barH};
-    SDL_RenderFillRect(renderer, &barBg);
-
-    // Bar fill
-    int filled = totalMs > 0 ? (int)((double)posMs / totalMs * (barW - 80)) : 0;
-    SDL_SetRenderDrawColor(renderer, 80, 200, 120, 255);
-    SDL_Rect barFill = {barX + 40, barY, filled, barH};
-    SDL_RenderFillRect(renderer, &barFill);
 
     SDL_RenderPresent(renderer);
 }
@@ -1211,11 +1256,11 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     }
 
     if (useSDL) {
-        // Window size based on face count
+        // Window size matching original codec proportions
         int numFaces = 0;
         for (auto &n : vox.charas) if (g_faces.count(n)) numFaces++;
-        int winW = std::max(500, numFaces * (52 * 3 + 24) + (numFaces - 1) * 20 + 60);
-        int winH = 89 * 3 + 160;
+        int winW = numFaces >= 2 ? 640 : 400;
+        int winH = 420;
 
         sdlWin = SDL_CreateWindow("MGS1 Codec",
             SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
