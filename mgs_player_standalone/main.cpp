@@ -65,13 +65,15 @@ static std::vector<GameFace> g_gameFaces;
 static std::map<uint16_t, std::string> g_faceMapping; // code -> character name
 static std::string g_faceDatPath;
 
-// Mouth/eye overlay textures (keyed by character name)
-static std::map<std::string, SDL_Texture*> g_mouthOpenTextures;   // mouth[1] = wide open
-static std::map<std::string, SDL_Texture*> g_mouthClosedTextures; // mouth[0] = slight open
-static std::map<std::string, SDL_Texture*> g_eyeBlinkTextures;    // eyes[1] = blink
-struct MouthOverlayInfo { int x, y, width, height; };
-static std::map<std::string, MouthOverlayInfo> g_mouthOverlayInfo;
-static std::map<std::string, MouthOverlayInfo> g_eyeOverlayInfo;
+// Mouth/eye overlay textures (keyed by FACE.DAT face code for per-conversation variants)
+static std::map<uint16_t, SDL_Texture*> g_mouthOpenTextures;   // mouth[1] = wide open
+static std::map<uint16_t, SDL_Texture*> g_mouthClosedTextures; // mouth[0] = slight open
+static std::map<uint16_t, SDL_Texture*> g_eyeBlinkTextures;    // eyes[1] = blink
+struct OverlayInfo { int x, y, width, height; };
+static std::map<uint16_t, OverlayInfo> g_mouthOverlayInfo;
+static std::map<uint16_t, OverlayInfo> g_eyeOverlayInfo;
+// Track which face code was used for each character name
+static std::map<std::string, uint16_t> g_activeFaceCode;
 
 static void decodeFacePalette(const uint8_t *data, uint8_t rgb[256][3]) {
     for (int i = 0; i < 256; i++) {
@@ -302,6 +304,7 @@ static void applyFaceMapping() {
             // Only add to g_faces if not already loaded (PNG fallback)
             if (g_faces.find(it->second) == g_faces.end()) {
                 g_faces[it->second] = gf.base;
+                g_activeFaceCode[it->second] = gf.code;
             }
         }
     }
@@ -386,58 +389,39 @@ static void initFaceTextures() {
 }
 
 // Create mouth overlay textures (call after SDL init and applyFaceMapping)
+static SDL_Texture* createOverlayTexture(const FaceSprite &sp) {
+    if (sp.width <= 0 || sp.height <= 0 ||
+        (int)sp.pixels.size() < sp.width * sp.height * 3) return nullptr;
+    SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+        (void*)sp.pixels.data(), sp.width, sp.height,
+        24, sp.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+    if (!surf) return nullptr;
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+    SDL_FreeSurface(surf);
+    if (tex) SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+    return tex;
+}
+
 static void initMouthTextures() {
     for (auto &gf : g_gameFaces) {
         if (gf.mappedName.empty()) continue;
-        // Mouth open texture
-        if (gf.mouth1.width > 0 && gf.mouth1.height > 0 &&
-            (int)gf.mouth1.pixels.size() >= gf.mouth1.width * gf.mouth1.height * 3) {
-            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
-                (void*)gf.mouth1.pixels.data(), gf.mouth1.width, gf.mouth1.height,
-                24, gf.mouth1.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
-            if (surf) {
-                SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
-                SDL_FreeSurface(surf);
-                if (tex) {
-                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
-                    g_mouthOpenTextures[gf.mappedName] = tex;
-                }
-            }
-            g_mouthOverlayInfo[gf.mappedName] = {gf.mouth1.x, gf.mouth1.y,
-                                                   gf.mouth1.width, gf.mouth1.height};
-        }
-        // Mouth closed texture
-        if (gf.mouth0.width > 0 && gf.mouth0.height > 0 &&
-            (int)gf.mouth0.pixels.size() >= gf.mouth0.width * gf.mouth0.height * 3) {
-            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
-                (void*)gf.mouth0.pixels.data(), gf.mouth0.width, gf.mouth0.height,
-                24, gf.mouth0.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
-            if (surf) {
-                SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
-                SDL_FreeSurface(surf);
-                if (tex) {
-                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
-                    g_mouthClosedTextures[gf.mappedName] = tex;
-                }
-            }
-        }
+        uint16_t code = gf.code;
 
-        // Eye blink texture (eyes[1])
-        if (gf.eyes1.width > 0 && gf.eyes1.height > 0 &&
-            (int)gf.eyes1.pixels.size() >= gf.eyes1.width * gf.eyes1.height * 3) {
-            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
-                (void*)gf.eyes1.pixels.data(), gf.eyes1.width, gf.eyes1.height,
-                24, gf.eyes1.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
-            if (surf) {
-                SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
-                SDL_FreeSurface(surf);
-                if (tex) {
-                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
-                    g_eyeBlinkTextures[gf.mappedName] = tex;
-                }
-            }
-            g_eyeOverlayInfo[gf.mappedName] = {gf.eyes1.x, gf.eyes1.y,
-                                                 gf.eyes1.width, gf.eyes1.height};
+        // Mouth open (mouth[1] = wide open)
+        if (auto *tex = createOverlayTexture(gf.mouth1)) {
+            g_mouthOpenTextures[code] = tex;
+            g_mouthOverlayInfo[code] = {gf.mouth1.x, gf.mouth1.y,
+                                         gf.mouth1.width, gf.mouth1.height};
+        }
+        // Mouth closed (mouth[0] = slight open)
+        if (auto *tex = createOverlayTexture(gf.mouth0))
+            g_mouthClosedTextures[code] = tex;
+
+        // Eye blink (eyes[1])
+        if (auto *tex = createOverlayTexture(gf.eyes1)) {
+            g_eyeBlinkTextures[code] = tex;
+            g_eyeOverlayInfo[code] = {gf.eyes1.x, gf.eyes1.y,
+                                       gf.eyes1.width, gf.eyes1.height};
         }
     }
 }
@@ -1354,21 +1338,27 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
             SDL_SetTextureColorMod(tex, 55, 65, 55);
         SDL_RenderCopy(renderer, tex, NULL, &dst);
 
-        // Mouth overlay (lip-sync): mouthFrame 0=base, 1=mouth[0], 2=mouth[1]
+        // Look up the face code for this character (for per-variant mouth/eye sprites)
+        uint16_t faceCode = 0;
         {
+            auto fc = g_activeFaceCode.find(slots[fi].name);
+            if (fc != g_activeFaceCode.end()) faceCode = fc->second;
+        }
+
+        // Mouth overlay (lip-sync): mouthFrame 0=base, 1=mouth[0], 2=mouth[1]
+        if (faceCode > 0) {
             double faceScale = (double)faceH / 89.0;
             int activeMouth = isActive ? mouthFrame : 0;
-            // mouth[0] = g_mouthClosedTextures (slight open), mouth[1] = g_mouthOpenTextures (wide open)
             SDL_Texture *mtex = nullptr;
             if (activeMouth == 1) {
-                auto it2 = g_mouthClosedTextures.find(slots[fi].name);
+                auto it2 = g_mouthClosedTextures.find(faceCode);
                 if (it2 != g_mouthClosedTextures.end()) mtex = it2->second;
             } else if (activeMouth >= 2) {
-                auto it2 = g_mouthOpenTextures.find(slots[fi].name);
+                auto it2 = g_mouthOpenTextures.find(faceCode);
                 if (it2 != g_mouthOpenTextures.end()) mtex = it2->second;
             }
             if (mtex) {
-                auto mi = g_mouthOverlayInfo.find(slots[fi].name);
+                auto mi = g_mouthOverlayInfo.find(faceCode);
                 if (mi != g_mouthOverlayInfo.end()) {
                     int mx = fx + border + (int)(mi->second.x * faceScale);
                     int my = fy + border + (int)(mi->second.y * faceScale);
@@ -1385,10 +1375,10 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         }
 
         // Eye blink overlay
-        if (eyeBlink && isActive) {
+        if (eyeBlink && isActive && faceCode > 0) {
             double faceScale = (double)faceH / 89.0;
-            auto it2 = g_eyeBlinkTextures.find(slots[fi].name);
-            auto ei = g_eyeOverlayInfo.find(slots[fi].name);
+            auto it2 = g_eyeBlinkTextures.find(faceCode);
+            auto ei = g_eyeOverlayInfo.find(faceCode);
             if (it2 != g_eyeBlinkTextures.end() && ei != g_eyeOverlayInfo.end()) {
                 int ex = fx + border + (int)(ei->second.x * faceScale);
                 int ey = fy + border + (int)(ei->second.y * faceScale);
