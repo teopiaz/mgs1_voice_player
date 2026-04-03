@@ -16,6 +16,8 @@
 
 #include "font.h"
 
+#include <SDL.h>
+
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -33,6 +35,10 @@
 #include <termios.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+
+// ── SDL2 globals ──
+
+static bool g_noSDL = false; // --no-sdl flag
 
 // ── Face image data ──
 
@@ -833,6 +839,287 @@ static bool exportSrt(const VoxData &vox, const std::string &path) {
     return true;
 }
 
+// ── SDL2 Codec Screen ──
+
+// Classic 8x8 bitmap font (CP437-style, printable ASCII 0x20-0x7E)
+static const uint8_t g_font8x8[95][8] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' '
+    {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00}, // '!'
+    {0x6C,0x6C,0x00,0x00,0x00,0x00,0x00,0x00}, // '"'
+    {0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00}, // '#'
+    {0x18,0x7E,0xC0,0x7C,0x06,0xFC,0x18,0x00}, // '$'
+    {0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00}, // '%'
+    {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00}, // '&'
+    {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00}, // '''
+    {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00}, // '('
+    {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00}, // ')'
+    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00}, // '*'
+    {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00}, // '+'
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30}, // ','
+    {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00}, // '-'
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00}, // '.'
+    {0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00}, // '/'
+    {0x7C,0xC6,0xCE,0xDE,0xF6,0xE6,0x7C,0x00}, // '0'
+    {0x18,0x38,0x78,0x18,0x18,0x18,0x7E,0x00}, // '1'
+    {0x7C,0xC6,0x06,0x1C,0x30,0x66,0xFE,0x00}, // '2'
+    {0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00}, // '3'
+    {0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00}, // '4'
+    {0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00}, // '5'
+    {0x38,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00}, // '6'
+    {0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00}, // '7'
+    {0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00}, // '8'
+    {0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00}, // '9'
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00}, // ':'
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30}, // ';'
+    {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00}, // '<'
+    {0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00}, // '='
+    {0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00}, // '>'
+    {0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00}, // '?'
+    {0x7C,0xC6,0xDE,0xDE,0xDC,0xC0,0x7C,0x00}, // '@'
+    {0x38,0x6C,0xC6,0xFE,0xC6,0xC6,0xC6,0x00}, // 'A'
+    {0xFC,0x66,0x66,0x7C,0x66,0x66,0xFC,0x00}, // 'B'
+    {0x3C,0x66,0xC0,0xC0,0xC0,0x66,0x3C,0x00}, // 'C'
+    {0xF8,0x6C,0x66,0x66,0x66,0x6C,0xF8,0x00}, // 'D'
+    {0xFE,0x62,0x68,0x78,0x68,0x62,0xFE,0x00}, // 'E'
+    {0xFE,0x62,0x68,0x78,0x68,0x60,0xF0,0x00}, // 'F'
+    {0x3C,0x66,0xC0,0xC0,0xCE,0x66,0x3E,0x00}, // 'G'
+    {0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00}, // 'H'
+    {0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, // 'I'
+    {0x1E,0x0C,0x0C,0x0C,0xCC,0xCC,0x78,0x00}, // 'J'
+    {0xE6,0x66,0x6C,0x78,0x6C,0x66,0xE6,0x00}, // 'K'
+    {0xF0,0x60,0x60,0x60,0x62,0x66,0xFE,0x00}, // 'L'
+    {0xC6,0xEE,0xFE,0xD6,0xC6,0xC6,0xC6,0x00}, // 'M'
+    {0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00}, // 'N'
+    {0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00}, // 'O'
+    {0xFC,0x66,0x66,0x7C,0x60,0x60,0xF0,0x00}, // 'P'
+    {0x7C,0xC6,0xC6,0xC6,0xD6,0xDE,0x7C,0x06}, // 'Q'
+    {0xFC,0x66,0x66,0x7C,0x6C,0x66,0xE6,0x00}, // 'R'
+    {0x7C,0xC6,0x60,0x38,0x0C,0xC6,0x7C,0x00}, // 'S'
+    {0x7E,0x5A,0x18,0x18,0x18,0x18,0x3C,0x00}, // 'T'
+    {0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00}, // 'U'
+    {0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x10,0x00}, // 'V'
+    {0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00}, // 'W'
+    {0xC6,0xC6,0x6C,0x38,0x6C,0xC6,0xC6,0x00}, // 'X'
+    {0x66,0x66,0x66,0x3C,0x18,0x18,0x3C,0x00}, // 'Y'
+    {0xFE,0xC6,0x8C,0x18,0x32,0x66,0xFE,0x00}, // 'Z'
+    {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00}, // '['
+    {0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00}, // '\'
+    {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00}, // ']'
+    {0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00}, // '^'
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF}, // '_'
+    {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00}, // '`'
+    {0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00}, // 'a'
+    {0xE0,0x60,0x7C,0x66,0x66,0x66,0xDC,0x00}, // 'b'
+    {0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00}, // 'c'
+    {0x1C,0x0C,0x7C,0xCC,0xCC,0xCC,0x76,0x00}, // 'd'
+    {0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00}, // 'e'
+    {0x1C,0x36,0x30,0x78,0x30,0x30,0x78,0x00}, // 'f'
+    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x78}, // 'g'
+    {0xE0,0x60,0x6C,0x76,0x66,0x66,0xE6,0x00}, // 'h'
+    {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00}, // 'i'
+    {0x06,0x00,0x0E,0x06,0x06,0x66,0x66,0x3C}, // 'j'
+    {0xE0,0x60,0x66,0x6C,0x78,0x6C,0xE6,0x00}, // 'k'
+    {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00}, // 'l'
+    {0x00,0x00,0xEC,0xFE,0xD6,0xC6,0xC6,0x00}, // 'm'
+    {0x00,0x00,0xDC,0x66,0x66,0x66,0x66,0x00}, // 'n'
+    {0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00}, // 'o'
+    {0x00,0x00,0xDC,0x66,0x66,0x7C,0x60,0xF0}, // 'p'
+    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x1E}, // 'q'
+    {0x00,0x00,0xDC,0x76,0x60,0x60,0xF0,0x00}, // 'r'
+    {0x00,0x00,0x7C,0xC0,0x7C,0x06,0xFC,0x00}, // 's'
+    {0x30,0x30,0x7C,0x30,0x30,0x34,0x18,0x00}, // 't'
+    {0x00,0x00,0xCC,0xCC,0xCC,0xCC,0x76,0x00}, // 'u'
+    {0x00,0x00,0xC6,0xC6,0xC6,0x6C,0x38,0x00}, // 'v'
+    {0x00,0x00,0xC6,0xC6,0xD6,0xFE,0x6C,0x00}, // 'w'
+    {0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00}, // 'x'
+    {0x00,0x00,0xC6,0xC6,0xCE,0x76,0x06,0x7C}, // 'y'
+    {0x00,0x00,0xFC,0x98,0x30,0x64,0xFC,0x00}, // 'z'
+    {0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00}, // '{'
+    {0x18,0x18,0x18,0x00,0x18,0x18,0x18,0x00}, // '|'
+    {0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00}, // '}'
+    {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00}, // '~'
+};
+
+static void sdlDrawText(SDL_Renderer *r, int x, int y, const char *text, SDL_Color col, int scale = 2) {
+    SDL_SetRenderDrawColor(r, col.r, col.g, col.b, col.a);
+    int cx = x, cy = y;
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') { cy += 8 * scale + 2; cx = x; continue; }
+        int idx = *p - 0x20;
+        if (idx < 0 || idx >= 95) idx = '?' - 0x20;
+        for (int row = 0; row < 8; row++) {
+            uint8_t bits = g_font8x8[idx][row];
+            for (int col2 = 0; col2 < 8; col2++) {
+                if (bits & (0x80 >> col2)) {
+                    SDL_Rect px = {cx + col2 * scale, cy + row * scale, scale, scale};
+                    SDL_RenderFillRect(r, &px);
+                }
+            }
+        }
+        cx += 8 * scale;
+    }
+}
+
+static int sdlTextWidth(const char *text, int scale = 2) {
+    int maxW = 0, w = 0;
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') { if (w > maxW) maxW = w; w = 0; }
+        else w += 8 * scale;
+    }
+    return w > maxW ? w : maxW;
+}
+
+// SDL2 codec screen renderer
+static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
+                                const VoxData &vox,
+                                const std::map<std::string, SDL_Texture*> &faceTextures,
+                                int activeTrack, int posMs, int totalMs,
+                                const std::string &caption, int scanlineY) {
+    int winW, winH;
+    SDL_GetWindowSize(window, &winW, &winH);
+
+    // Dark green-black background
+    SDL_SetRenderDrawColor(renderer, 8, 16, 8, 255);
+    SDL_RenderClear(renderer);
+
+    // Layout
+    int faceScale = 3;
+    int faceW = 52 * faceScale;
+    int faceH = 89 * faceScale;
+    int borderW = 2;
+    int faceGap = 20;
+
+    int numFaces = 0;
+    std::vector<std::string> faceNames;
+    for (auto &name : vox.charas) {
+        if (faceTextures.count(name)) {
+            faceNames.push_back(name);
+            numFaces++;
+        }
+    }
+    if (numFaces == 0) numFaces = 1; // avoid /0
+
+    int totalFaceW = numFaces * (faceW + borderW * 2) + (numFaces - 1) * faceGap;
+    int faceStartX = (winW - totalFaceW) / 2;
+    int faceStartY = 20;
+
+    // Draw each face
+    for (int fi = 0; fi < (int)faceNames.size(); fi++) {
+        auto it = faceTextures.find(faceNames[fi]);
+        if (it == faceTextures.end()) continue;
+
+        bool isActive = (fi + 1 == activeTrack);
+        int fx = faceStartX + fi * (faceW + borderW * 2 + faceGap);
+        int fy = faceStartY;
+
+        // Green border
+        SDL_Color borderCol = isActive ? SDL_Color{80, 200, 120, 255} : SDL_Color{40, 60, 40, 255};
+        SDL_SetRenderDrawColor(renderer, borderCol.r, borderCol.g, borderCol.b, 255);
+        SDL_Rect borderRect = {fx, fy, faceW + borderW * 2, faceH + borderW * 2};
+        SDL_RenderDrawRect(renderer, &borderRect);
+        SDL_Rect borderRect2 = {fx + 1, fy + 1, faceW + borderW * 2 - 2, faceH + borderW * 2 - 2};
+        SDL_RenderDrawRect(renderer, &borderRect2);
+
+        // Face texture
+        SDL_Rect dst = {fx + borderW, fy + borderW, faceW, faceH};
+        SDL_Texture *tex = it->second;
+
+        if (isActive) {
+            // Bright green tint
+            SDL_SetTextureColorMod(tex, 150, 255, 200);
+        } else {
+            // Dim gray
+            SDL_SetTextureColorMod(tex, 80, 80, 80);
+        }
+        SDL_RenderCopy(renderer, tex, NULL, &dst);
+
+        // Scanline sweep (semi-transparent bright bands over the face)
+        if (isActive) {
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_ADD);
+            int bandH = faceH / 8;
+            int stagger = (fi % 2) * (faceH / 3);
+            for (int b = 0; b < 3; b++) {
+                int bandY = (scanlineY * 3 + stagger + b * faceH / 3) % faceH;
+                for (int dy = 0; dy < bandH; dy++) {
+                    int alpha = (int)(35.0 * (1.0 - (double)dy / bandH));
+                    SDL_SetRenderDrawColor(renderer, 60, 140, 80, alpha);
+                    SDL_Rect line = {fx + borderW, fy + borderW + bandY + dy, faceW, 1};
+                    SDL_RenderFillRect(renderer, &line);
+                }
+            }
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+        }
+
+        // CRT horizontal lines
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, isActive ? 30 : 50);
+        for (int y = 0; y < faceH; y += 2) {
+            SDL_Rect line = {fx + borderW, fy + borderW + y, faceW, 1};
+            SDL_RenderFillRect(renderer, &line);
+        }
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+
+        // Character name below face
+        SDL_Color nameCol = isActive ? SDL_Color{150, 255, 200, 255} : SDL_Color{80, 80, 80, 255};
+        int nameW = sdlTextWidth(faceNames[fi].c_str(), 2);
+        int nameX = fx + borderW + (faceW - nameW) / 2;
+        sdlDrawText(renderer, nameX, fy + borderW * 2 + faceH + 6, faceNames[fi].c_str(), nameCol, 2);
+    }
+
+    // Caption box
+    int captionY = faceStartY + faceH + borderW * 2 + 36;
+    int captionBoxW = winW - 40;
+    int captionBoxX = 20;
+
+    // Caption border
+    SDL_SetRenderDrawColor(renderer, 40, 80, 50, 255);
+    SDL_Rect capBorder = {captionBoxX, captionY, captionBoxW, 60};
+    SDL_RenderDrawRect(renderer, &capBorder);
+
+    // Caption text
+    if (!caption.empty()) {
+        // Speaker name
+        std::string displayText;
+        int idx = activeTrack - 1;
+        if (idx >= 0 && idx < (int)vox.charas.size())
+            displayText = "[" + vox.charas[idx] + "] ";
+        displayText += caption;
+        // Truncate to fit
+        int maxChars = (captionBoxW - 16) / 16;
+        if ((int)displayText.size() > maxChars)
+            displayText = displayText.substr(0, maxChars);
+        sdlDrawText(renderer, captionBoxX + 8, captionY + 8,
+                    displayText.c_str(), {180, 255, 210, 255}, 2);
+    }
+
+    // Progress bar
+    int barY = captionY + 72;
+    int barX = captionBoxX;
+    int barW = captionBoxW;
+    int barH = 4;
+
+    // Time labels
+    char timeBuf[16];
+    snprintf(timeBuf, sizeof(timeBuf), "%d:%02d", posMs / 60000, (posMs % 60000) / 1000);
+    sdlDrawText(renderer, barX, barY - 2, timeBuf, {100, 180, 130, 255}, 1);
+    snprintf(timeBuf, sizeof(timeBuf), "%d:%02d", totalMs / 60000, (totalMs % 60000) / 1000);
+    int endW = sdlTextWidth(timeBuf, 1);
+    sdlDrawText(renderer, barX + barW - endW, barY - 2, timeBuf, {80, 80, 80, 255}, 1);
+
+    // Bar background
+    SDL_SetRenderDrawColor(renderer, 30, 50, 35, 255);
+    SDL_Rect barBg = {barX + 40, barY, barW - 80, barH};
+    SDL_RenderFillRect(renderer, &barBg);
+
+    // Bar fill
+    int filled = totalMs > 0 ? (int)((double)posMs / totalMs * (barW - 80)) : 0;
+    SDL_SetRenderDrawColor(renderer, 80, 200, 120, 255);
+    SDL_Rect barFill = {barX + 40, barY, filled, barH};
+    SDL_RenderFillRect(renderer, &barFill);
+
+    SDL_RenderPresent(renderer);
+}
+
 // ── Terminal playback ──
 
 static std::atomic<bool> g_running{true};
@@ -849,6 +1136,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     auto &trackChanges = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
                          ? vox.trackChangesLang1 : vox.trackChangesLang2;
 
+    // Init audio
     ma_decoder decoder;
     ma_decoder_config decoderConfig = ma_decoder_config_init(ma_format_f32, 0, 0);
     ma_result result = ma_decoder_init_memory(vox.wavData.data(), vox.wavData.size(), &decoderConfig, &decoder);
@@ -887,39 +1175,100 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames);
     int totalMs = (int)((double)totalFrames / decoder.outputSampleRate * 1000);
 
-    // Set terminal to raw mode for non-blocking key read
-    struct termios oldt, newt;
-    tcgetattr(STDIN_FILENO, &oldt);
-    newt = oldt;
-    newt.c_lflag &= ~(ICANON | ECHO);
-    newt.c_cc[VMIN] = 0;
-    newt.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    // ── SDL2 path ──
+    bool useSDL = !g_noSDL && !g_faces.empty() && vox.charas.size() > 1;
+    SDL_Window *sdlWin = nullptr;
+    SDL_Renderer *sdlRen = nullptr;
+    std::map<std::string, SDL_Texture*> faceTextures;
 
-    // Hide cursor
-    printf("\033[?25l");
+    if (useSDL) {
+        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+            fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
+            useSDL = false;
+        }
+    }
 
+    if (useSDL) {
+        // Window size based on face count
+        int numFaces = 0;
+        for (auto &n : vox.charas) if (g_faces.count(n)) numFaces++;
+        int winW = std::max(500, numFaces * (52 * 3 + 24) + (numFaces - 1) * 20 + 60);
+        int winH = 89 * 3 + 160;
+
+        sdlWin = SDL_CreateWindow("MGS1 Codec",
+            SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            winW, winH, SDL_WINDOW_SHOWN);
+        if (!sdlWin) { fprintf(stderr, "SDL window failed: %s\n", SDL_GetError()); useSDL = false; }
+    }
+
+    if (useSDL) {
+        sdlRen = SDL_CreateRenderer(sdlWin, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (!sdlRen) { SDL_DestroyWindow(sdlWin); useSDL = false; }
+    }
+
+    if (useSDL) {
+        // Create textures from loaded face pixel data
+        for (auto &[name, img] : g_faces) {
+            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+                (void*)img.pixels.data(), img.width, img.height,
+                24, img.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+            if (surf) {
+                SDL_Texture *tex = SDL_CreateTextureFromSurface(sdlRen, surf);
+                SDL_FreeSurface(surf);
+                if (tex) {
+                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+                    faceTextures[name] = tex;
+                }
+            }
+        }
+    }
+
+    // ── Terminal fallback setup ──
+    struct termios oldt = {}, newt;
     bool hasFaces = vox.charas.size() > 1 && !g_faces.empty();
     int faceLines = 0;
     int scanlineY = 0;
+
+    if (!useSDL) {
+        tcgetattr(STDIN_FILENO, &oldt);
+        newt = oldt;
+        newt.c_lflag &= ~(ICANON | ECHO);
+        newt.c_cc[VMIN] = 0;
+        newt.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+        printf("\033[?25l");
+    }
 
     g_stopPlayback = false;
     std::string lastCaption;
     int lastActiveTrack = -1;
 
     while (g_running && !g_stopPlayback) {
-        char ch;
-        if (read(STDIN_FILENO, &ch, 1) == 1) {
-            if (ch == 'q' || ch == 'Q' || ch == 27) break;
+        // ── Input ──
+        if (useSDL) {
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_QUIT) g_stopPlayback = true;
+                if (ev.type == SDL_KEYDOWN) {
+                    if (ev.key.keysym.sym == SDLK_q || ev.key.keysym.sym == SDLK_ESCAPE)
+                        g_stopPlayback = true;
+                }
+            }
+            if (g_stopPlayback) break;
+        } else {
+            char ch;
+            if (read(STDIN_FILENO, &ch, 1) == 1) {
+                if (ch == 'q' || ch == 'Q' || ch == 27) break;
+            }
         }
 
+        // ── Playback position ──
         ma_uint64 cursor;
         ma_decoder_get_cursor_in_pcm_frames(&decoder, &cursor);
         int posMs = (int)((double)cursor / decoder.outputSampleRate * 1000);
-
         if (posMs >= totalMs) break;
 
-        // Find current active track
+        // Find active track and caption
         int activeTrack = -1;
         for (auto &tc : trackChanges) {
             if (posMs >= tc.timeMs && posMs <= tc.timeMs + tc.durationMs) {
@@ -927,8 +1276,6 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
                 break;
             }
         }
-
-        // Find current caption
         std::string caption;
         for (auto &c : captions) {
             if (posMs >= c.timeMs && posMs <= c.timeMs + c.durationMs) {
@@ -937,60 +1284,64 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
             }
         }
 
-        // Redraw every frame when faces are shown (scanline animates), otherwise on change
-        bool needRedraw = hasFaces;
-        bool captionChanged = (caption != lastCaption || activeTrack != lastActiveTrack);
-
-        if (needRedraw || captionChanged) {
-            // Move cursor to top of our drawing area
-            if (faceLines > 0 || !lastCaption.empty()) {
-                int linesToClear = faceLines + 3; // faces + time + caption + blank
-                printf("\033[%dA", linesToClear);
+        // ── Render ──
+        if (useSDL) {
+            sdlRenderCodecFrame(sdlRen, sdlWin, vox, faceTextures,
+                                activeTrack, posMs, totalMs, caption, scanlineY);
+            scanlineY += 2;
+        } else {
+            bool needRedraw = hasFaces;
+            bool captionChanged = (caption != lastCaption || activeTrack != lastActiveTrack);
+            if (needRedraw || captionChanged) {
+                if (faceLines > 0 || !lastCaption.empty()) {
+                    printf("\033[%dA", faceLines + 3);
+                }
+                if (hasFaces) {
+                    int lines = 0;
+                    std::string faceStr = renderFaces(vox.charas, activeTrack, scanlineY, lines);
+                    faceLines = lines;
+                    printf("%s", faceStr.c_str());
+                    scanlineY += 2;
+                }
+                int barW = std::min(40, getTermWidth() - 20);
+                int filled = totalMs > 0 ? (int)((double)posMs / totalMs * barW) : 0;
+                printf("\n  \033[32m%d:%02d\033[0m ", posMs / 60000, (posMs % 60000) / 1000);
+                printf("\033[90m[");
+                for (int i = 0; i < barW; i++)
+                    printf(i < filled ? "\033[32m━" : "\033[90m─");
+                printf("\033[90m]\033[0m ");
+                printf("\033[90m%d:%02d\033[0m\n", totalMs / 60000, (totalMs % 60000) / 1000);
+                printf("\033[K");
+                if (!caption.empty()) {
+                    std::string speaker;
+                    int idx = activeTrack - 1;
+                    if (idx >= 0 && idx < (int)vox.charas.size())
+                        speaker = vox.charas[idx];
+                    if (!speaker.empty())
+                        printf("  \033[1;32m[%s]\033[0m %s", speaker.c_str(), caption.c_str());
+                    else
+                        printf("  %s", caption.c_str());
+                }
+                printf("\n");
+                fflush(stdout);
+                lastCaption = caption;
+                lastActiveTrack = activeTrack;
             }
-
-            if (hasFaces) {
-                int lines = 0;
-                std::string faceStr = renderFaces(vox.charas, activeTrack, scanlineY, lines);
-                faceLines = lines;
-                printf("%s", faceStr.c_str());
-                scanlineY += 2;
-            }
-
-            // Time bar
-            int barW = std::min(40, getTermWidth() - 20);
-            int filled = totalMs > 0 ? (int)((double)posMs / totalMs * barW) : 0;
-            printf("\n  \033[32m%d:%02d\033[0m ", posMs / 60000, (posMs % 60000) / 1000);
-            printf("\033[90m[");
-            for (int i = 0; i < barW; i++)
-                printf(i < filled ? "\033[32m━" : "\033[90m─");
-            printf("\033[90m]\033[0m ");
-            printf("\033[90m%d:%02d\033[0m\n", totalMs / 60000, (totalMs % 60000) / 1000);
-
-            // Caption
-            printf("\033[K");
-            if (!caption.empty()) {
-                std::string speaker;
-                int idx = activeTrack - 1;
-                if (idx >= 0 && idx < (int)vox.charas.size())
-                    speaker = vox.charas[idx];
-                if (!speaker.empty())
-                    printf("  \033[1;32m[%s]\033[0m %s", speaker.c_str(), caption.c_str());
-                else
-                    printf("  %s", caption.c_str());
-            }
-            printf("\n");
-
-            fflush(stdout);
-            lastCaption = caption;
-            lastActiveTrack = activeTrack;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
     }
 
-    // Show cursor, reset
-    printf("\033[?25h\033[0m\n");
-    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    // Cleanup
+    if (useSDL) {
+        for (auto &[name, tex] : faceTextures) SDL_DestroyTexture(tex);
+        SDL_DestroyRenderer(sdlRen);
+        SDL_DestroyWindow(sdlWin);
+        SDL_Quit();
+    } else {
+        printf("\033[?25h\033[0m\n");
+        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    }
 
     ma_device_uninit(&device);
     ma_decoder_uninit(&decoder);
@@ -1170,6 +1521,7 @@ static void printUsage(const char *prog) {
     printf("  --export-wav <path>   Export audio to WAV file\n");
     printf("  --export-srt <path>   Export subtitles to SRT file\n");
     printf("  --no-play             Don't play audio (just export)\n");
+    printf("  --no-sdl              Force terminal rendering (no SDL2 window)\n");
     printf("  --info                Show file info only\n");
 }
 
@@ -1202,6 +1554,7 @@ int main(int argc, char *argv[]) {
         else if (arg == "--export-srt" && i + 1 < argc) exportSrtPath = argv[++i];
         else if (arg == "--faces" && i + 1 < argc) facesDir = argv[++i];
         else if (arg == "--no-play") noPlay = true;
+        else if (arg == "--no-sdl") g_noSDL = true;
         else if (arg == "--info") infoOnly = true;
         else if (arg == "--list") listBanks = true;
         else if (arg == "--bank" && i + 1 < argc) bankNum = atoi(argv[++i]);
