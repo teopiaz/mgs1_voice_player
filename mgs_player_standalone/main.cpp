@@ -102,15 +102,14 @@ static int getTermWidth() {
 // Render faces side-by-side into terminal using half-block characters.
 // Returns a string buffer with ANSI escape codes, plus the number of lines used.
 static std::string renderFaces(const std::vector<std::string> &charas,
-                               int activeIndex, // 1-based track index, -1 = none
-                               int scanlineY,   // scanline position (pixel row)
+                               int activeIndex,
+                               int scanlineY,
                                int &outLines) {
     if (charas.empty() || g_faces.empty()) {
         outLines = 0;
         return "";
     }
 
-    // Collect available faces
     std::vector<const FaceImage*> faceImgs;
     std::vector<std::string> faceNames;
     for (auto &name : charas) {
@@ -127,16 +126,13 @@ static std::string renderFaces(const std::vector<std::string> &charas,
     int srcW = faceImgs[0]->width;   // 52
     int srcH = faceImgs[0]->height;  // 89
 
-    // Calculate scale to fit faces side-by-side with 2-char gaps
     int gap = 2;
     int availW = termW - (numFaces - 1) * gap;
     int faceW = std::min(srcW, availW / numFaces);
-    // Scale height proportionally, each character = 2 pixel rows (half-block)
     int faceH = (int)((double)faceW / srcW * srcH);
-    if (faceH % 2 != 0) faceH++; // make even for half-block pairs
+    if (faceH % 2 != 0) faceH++;
     int charRows = faceH / 2;
 
-    // Cap height to something reasonable
     if (charRows > 30) {
         charRows = 30;
         faceH = charRows * 2;
@@ -147,15 +143,13 @@ static std::string renderFaces(const std::vector<std::string> &charas,
     int leftPad = std::max(0, (termW - totalW) / 2);
 
     std::string buf;
-    buf.reserve(charRows * totalW * 40); // rough estimate
+    buf.reserve(charRows * totalW * 40);
 
     for (int row = 0; row < charRows; row++) {
-        // Padding to center
         for (int p = 0; p < leftPad; p++) buf += ' ';
 
         for (int fi = 0; fi < numFaces; fi++) {
             if (fi > 0) {
-                // Gap between faces
                 buf += "\033[0m";
                 for (int g = 0; g < gap; g++) buf += ' ';
             }
@@ -166,7 +160,6 @@ static std::string renderFaces(const std::vector<std::string> &charas,
             int botPixelRow = row * 2 + 1;
 
             for (int col = 0; col < faceW; col++) {
-                // Sample from source image (nearest neighbor)
                 int sx = col * srcW / faceW;
                 int syTop = topPixelRow * srcH / faceH;
                 int syBot = botPixelRow * srcH / faceH;
@@ -176,46 +169,57 @@ static std::string renderFaces(const std::vector<std::string> &charas,
 
                 auto getPixel = [&](int px, int py) -> std::tuple<int,int,int> {
                     int idx = (py * srcW + px) * 3;
-                    int r = face->pixels[idx];
-                    int g = face->pixels[idx+1];
-                    int b = face->pixels[idx+2];
-                    return {r, g, b};
+                    return {face->pixels[idx], face->pixels[idx+1], face->pixels[idx+2]};
                 };
 
                 auto [rT, gT, bT] = getPixel(sx, syTop);
                 auto [rB, gB, bB] = getPixel(sx, syBot);
 
                 if (isActive) {
-                    // Green codec tint (like original) + scanline effect
-                    // The source images are already green-tinted, just brighten
                     int lT = (rT * 30 + gT * 59 + bT * 11) / 100;
                     int lB = (rB * 30 + gB * 59 + bB * 11) / 100;
 
-                    // Scanline band effect
-                    int scanH = faceH / 6;
-                    int sy1 = scanlineY % faceH;
-                    int sy2 = (scanlineY + faceH/3) % faceH;
-                    bool scanTop = (topPixelRow >= sy1 && topPixelRow < sy1 + scanH) ||
-                                   (topPixelRow >= sy2 && topPixelRow < sy2 + scanH);
-                    bool scanBot = (botPixelRow >= sy1 && botPixelRow < sy1 + scanH) ||
-                                   (botPixelRow >= sy2 && botPixelRow < sy2 + scanH);
+                    // Scanline effect: 3 bands with gradient falloff
+                    // Each band has a bright leading edge that fades
+                    // Stagger per-face so adjacent faces don't align
+                    int bandH = std::max(2, faceH / 8);
+                    int stagger = (fi % 2) * (faceH / 3);
+                    auto scanIntensity = [&](int py) -> double {
+                        for (int b = 0; b < 3; b++) {
+                            int bandY = (scanlineY + stagger + b * faceH / 3) % faceH;
+                            int dist = py - bandY;
+                            if (dist < 0) dist += faceH; // wrap
+                            if (dist < bandH) {
+                                // Gradient: bright at leading edge, fades out
+                                return 0.35 * (1.0 - (double)dist / bandH);
+                            }
+                        }
+                        return 0.0;
+                    };
+                    double sT = scanIntensity(topPixelRow);
+                    double sB = scanIntensity(botPixelRow);
 
-                    // Active: bright green with glow (#adffd6)
-                    rT = std::min(255, (int)(lT * 0.68 + (scanTop ? 30 : 0)));
-                    gT = std::min(255, (int)(lT * 1.0  + (scanTop ? 40 : 0)));
-                    bT = std::min(255, (int)(lT * 0.84 + (scanTop ? 20 : 0)));
-                    rB = std::min(255, (int)(lB * 0.68 + (scanBot ? 30 : 0)));
-                    gB = std::min(255, (int)(lB * 1.0  + (scanBot ? 40 : 0)));
-                    bB = std::min(255, (int)(lB * 0.84 + (scanBot ? 20 : 0)));
+                    // CRT-style horizontal line dimming (every other row slightly darker)
+                    double crtT = (topPixelRow % 2 == 0) ? 1.0 : 0.92;
+                    double crtB = (botPixelRow % 2 == 0) ? 1.0 : 0.92;
+
+                    // Active: green codec tint (#adffd6) + scanline glow
+                    rT = std::min(255, (int)(lT * 0.68 * crtT + sT * 80));
+                    gT = std::min(255, (int)(lT * 1.0  * crtT + sT * 110));
+                    bT = std::min(255, (int)(lT * 0.84 * crtT + sT * 55));
+                    rB = std::min(255, (int)(lB * 0.68 * crtB + sB * 80));
+                    gB = std::min(255, (int)(lB * 1.0  * crtB + sB * 110));
+                    bB = std::min(255, (int)(lB * 0.84 * crtB + sB * 55));
                 } else {
-                    // Inactive: gray/dim
+                    // Inactive: dim gray with subtle CRT lines
                     int lT = (rT * 30 + gT * 59 + bT * 11) / 100;
                     int lB = (rB * 30 + gB * 59 + bB * 11) / 100;
-                    rT = gT = bT = lT / 2;
-                    rB = gB = bB = lB / 2;
+                    double crtT = (topPixelRow % 2 == 0) ? 0.5 : 0.44;
+                    double crtB = (botPixelRow % 2 == 0) ? 0.5 : 0.44;
+                    rT = gT = bT = (int)(lT * crtT);
+                    rB = gB = bB = (int)(lB * crtB);
                 }
 
-                // Emit ANSI 24-bit color: fg=top, bg=bottom, char=▀
                 char esc[64];
                 snprintf(esc, sizeof(esc),
                     "\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dm\xe2\x96\x80",
@@ -226,7 +230,7 @@ static std::string renderFaces(const std::vector<std::string> &charas,
         buf += "\033[0m\n";
     }
 
-    // Print character names below faces
+    // Character names
     for (int p = 0; p < leftPad; p++) buf += ' ';
     for (int fi = 0; fi < numFaces; fi++) {
         if (fi > 0) {
@@ -237,11 +241,7 @@ static std::string renderFaces(const std::vector<std::string> &charas,
         int pad = (faceW - (int)label.length()) / 2;
         if (pad < 0) pad = 0;
 
-        if (isActive)
-            buf += "\033[1;32m"; // bold green
-        else
-            buf += "\033[90m";   // dark gray
-
+        buf += isActive ? "\033[1;32m" : "\033[90m";
         for (int p = 0; p < pad; p++) buf += ' ';
         buf += label;
         int remaining = faceW - pad - (int)label.length();
@@ -250,7 +250,7 @@ static std::string renderFaces(const std::vector<std::string> &charas,
     }
     buf += "\n";
 
-    outLines = charRows + 1; // face rows + name row
+    outLines = charRows + 1;
     return buf;
 }
 
@@ -906,7 +906,6 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     g_stopPlayback = false;
     std::string lastCaption;
     int lastActiveTrack = -1;
-    int frameCounter = 0;
 
     while (g_running && !g_stopPlayback) {
         char ch;
@@ -938,14 +937,13 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
             }
         }
 
-        // Redraw faces on every frame (scanline animates), or when active track/caption changes
-        bool needRedraw = hasFaces && (frameCounter % 2 == 0); // animate scanline every other frame
+        // Redraw every frame when faces are shown (scanline animates), otherwise on change
+        bool needRedraw = hasFaces;
         bool captionChanged = (caption != lastCaption || activeTrack != lastActiveTrack);
 
         if (needRedraw || captionChanged) {
             // Move cursor to top of our drawing area
             if (faceLines > 0 || !lastCaption.empty()) {
-                // Move up to overwrite previous output
                 int linesToClear = faceLines + 3; // faces + time + caption + blank
                 printf("\033[%dA", linesToClear);
             }
@@ -955,7 +953,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
                 std::string faceStr = renderFaces(vox.charas, activeTrack, scanlineY, lines);
                 faceLines = lines;
                 printf("%s", faceStr.c_str());
-                scanlineY += 2; // advance scanline
+                scanlineY += 2;
             }
 
             // Time bar
@@ -987,7 +985,6 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
             lastActiveTrack = activeTrack;
         }
 
-        frameCounter++;
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
     }
 
