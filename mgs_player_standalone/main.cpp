@@ -1238,7 +1238,8 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 int activeTrack, int posMs, int totalMs,
                                 const std::string &caption, int scanlineY,
                                 int bankIndex = -1,
-                                int mouthFrame = 0, bool eyeBlink = false) {
+                                int mouthFrame = 0, bool eyeBlink = false,
+                                float openAnim = 1.0f) {
     int winW, winH;
     SDL_GetWindowSize(window, &winW, &winH);
 
@@ -1320,23 +1321,35 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         int fx = (fi == 0) ? faceBaseX : faceBaseX + framedW + centerGap;
         int fy = faceBaseY;
 
-        // Double-border frame
+        // Codec open animation: clip face height, center vertically
+        int visH = (int)(faceH * openAnim);
+        if (visH < 1 && openAnim > 0) visH = 1;
+        int visOffY = (faceH - visH) / 2;
+
+        // Double-border frame (always full size for the border effect)
         uint8_t br = isActive ? 50 : 25, bg = isActive ? 130 : 55, bb = isActive ? 70 : 30;
         sdlDrawDoubleBorder(renderer, fx, fy, framedW, framedH, br, bg, bb);
 
-        // Face fill background
+        // Face fill background (full area, dark)
         SDL_SetRenderDrawColor(renderer, 4, 10, 4, 255);
         SDL_Rect fillRect = {fx + border, fy + border, faceW, faceH};
         SDL_RenderFillRect(renderer, &fillRect);
 
-        // Face texture
-        SDL_Rect dst = {fx + border, fy + border, faceW, faceH};
+        if (visH <= 0) continue; // face not yet visible
+
+        // Face texture (clipped to visible portion)
+        // Source rect: vertical slice of the texture
+        int srcY = (int)(visOffY * 89.0 / faceH);
+        int srcH = (int)(visH * 89.0 / faceH);
+        if (srcH < 1) srcH = 1;
+        SDL_Rect src = {0, srcY, 52, srcH};
+        SDL_Rect dst = {fx + border, fy + border + visOffY, faceW, visH};
         SDL_Texture *tex = it->second;
         if (isActive)
             SDL_SetTextureColorMod(tex, 140, 255, 190);
         else
             SDL_SetTextureColorMod(tex, 55, 65, 55);
-        SDL_RenderCopy(renderer, tex, NULL, &dst);
+        SDL_RenderCopy(renderer, tex, &src, &dst);
 
         // Look up the face code for this character (for per-variant mouth/eye sprites)
         uint16_t faceCode = 0;
@@ -1577,6 +1590,7 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
     int totalMs = (int)((double)totalFrames / decoder.outputSampleRate * 1000);
 
     int scanlineY = 0;
+    float openAnim = 0.0f; // 0=closed, 1=fully open
     g_stopPlayback = false;
     int stableTrack = -1;     // debounced active track for face display
     int pendingTrack = -1;    // candidate track waiting to stabilize
@@ -1684,9 +1698,13 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
             nextBlinkAt = 60 + rand() % 90;
         }
 
+        // Codec open animation (~11 frames like original, ~0.36s at 30fps)
+        if (openAnim < 1.0f) openAnim += 0.09f;
+        if (openAnim > 1.0f) openAnim = 1.0f;
+
         sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
                             stableTrack, posMs, totalMs, caption, scanlineY, bankIndex,
-                            mouthFrame, eyeBlink);
+                            mouthFrame, eyeBlink, openAnim);
         scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
