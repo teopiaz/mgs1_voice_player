@@ -1516,6 +1516,144 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
     clearScreen();
 }
 
+// ── PS1 Disc Image Reader (ISO9660) ──
+
+static bool isDiscImage(const std::string &path) {
+    std::string upper = path;
+    std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+    auto ext = upper.substr(upper.find_last_of('.') + 1);
+    return ext == "BIN" || ext == "ISO" || ext == "CUE" || ext == "IMG";
+}
+
+struct DiscImage {
+    FILE *fp = nullptr;
+    int sectorSize = 2352;
+    int dataOffset = 24;   // Mode 2 Form 1
+};
+
+static bool discReadSector(DiscImage &disc, uint32_t lba, uint8_t *buf) {
+    if (fseek(disc.fp, (long)lba * disc.sectorSize + disc.dataOffset, SEEK_SET) != 0)
+        return false;
+    return fread(buf, 1, 2048, disc.fp) == 2048;
+}
+
+static bool discDetectFormat(DiscImage &disc) {
+    // Try to find ISO9660 PVD signature "CD001" at sector 16
+    uint8_t buf[2048];
+    // Try Mode 2 Form 1 (offset 24, sector 2352)
+    disc.sectorSize = 2352; disc.dataOffset = 24;
+    if (discReadSector(disc, 16, buf) && memcmp(buf + 1, "CD001", 5) == 0) return true;
+    // Try Mode 1 (offset 16, sector 2352)
+    disc.dataOffset = 16;
+    if (discReadSector(disc, 16, buf) && memcmp(buf + 1, "CD001", 5) == 0) return true;
+    // Try ISO (offset 0, sector 2048)
+    disc.sectorSize = 2048; disc.dataOffset = 0;
+    if (discReadSector(disc, 16, buf) && memcmp(buf + 1, "CD001", 5) == 0) return true;
+    return false;
+}
+
+struct IsoFile {
+    uint32_t lba;
+    uint32_t size;
+};
+
+static IsoFile discFindFile(DiscImage &disc, const std::string &targetPath) {
+    uint8_t buf[2048];
+    // Read PVD
+    discReadSector(disc, 16, buf);
+    uint32_t rootLba = *(uint32_t*)(buf + 156 + 2);
+    uint32_t rootSize = *(uint32_t*)(buf + 156 + 10);
+
+    // Split path into components (e.g. "MGS/VOX.DAT" → ["MGS", "VOX.DAT"])
+    std::vector<std::string> parts;
+    std::string part;
+    for (char c : targetPath) {
+        if (c == '/' || c == '\\') {
+            if (!part.empty()) { parts.push_back(part); part.clear(); }
+        } else {
+            part += toupper(c);
+        }
+    }
+    if (!part.empty()) parts.push_back(part);
+
+    uint32_t dirLba = rootLba;
+    uint32_t dirSize = rootSize;
+
+    for (size_t pi = 0; pi < parts.size(); pi++) {
+        bool isLast = (pi == parts.size() - 1);
+        // Read directory
+        std::vector<uint8_t> dirData;
+        for (uint32_t s = 0; s < (dirSize + 2047) / 2048; s++) {
+            discReadSector(disc, dirLba + s, buf);
+            dirData.insert(dirData.end(), buf, buf + 2048);
+        }
+
+        bool found = false;
+        for (size_t i = 0; i < dirSize; ) {
+            uint8_t recLen = dirData[i];
+            if (recLen == 0) { i = (i / 2048 + 1) * 2048; continue; }
+            uint8_t nameLen = dirData[i + 32];
+            std::string name((char*)&dirData[i + 33], nameLen);
+            // Strip ";1" version suffix
+            auto semi = name.find(';');
+            if (semi != std::string::npos) name = name.substr(0, semi);
+            // Uppercase for comparison
+            std::string nameUpper = name;
+            std::transform(nameUpper.begin(), nameUpper.end(), nameUpper.begin(), ::toupper);
+
+            uint32_t fileLba = *(uint32_t*)&dirData[i + 2];
+            uint32_t fileSize = *(uint32_t*)&dirData[i + 10];
+            bool isDir = dirData[i + 25] & 2;
+
+            if (nameUpper == parts[pi]) {
+                if (isLast && !isDir) {
+                    return {fileLba, fileSize};
+                } else if (!isLast && isDir) {
+                    dirLba = fileLba;
+                    dirSize = fileSize;
+                    found = true;
+                    break;
+                }
+            }
+            i += recLen;
+        }
+        if (!found && !isLast) return {0, 0};
+    }
+    return {0, 0};
+}
+
+static std::vector<uint8_t> discReadFile(DiscImage &disc, const IsoFile &file) {
+    std::vector<uint8_t> data(file.size);
+    uint8_t buf[2048];
+    uint32_t sectors = (file.size + 2047) / 2048;
+    for (uint32_t s = 0; s < sectors; s++) {
+        discReadSector(disc, file.lba + s, buf);
+        size_t copySize = std::min((size_t)2048, (size_t)(file.size - s * 2048));
+        memcpy(data.data() + s * 2048, buf, copySize);
+    }
+    return data;
+}
+
+static std::string parseCueFile(const std::string &cuePath) {
+    std::ifstream f(cuePath);
+    std::string line;
+    while (std::getline(f, line)) {
+        // Look for: FILE "something.bin" BINARY
+        auto pos = line.find("FILE");
+        if (pos != std::string::npos) {
+            auto q1 = line.find('"', pos);
+            auto q2 = line.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos) {
+                std::string binName = line.substr(q1 + 1, q2 - q1 - 1);
+                // Make path relative to .cue directory
+                auto dir = cuePath.substr(0, cuePath.find_last_of("/\\") + 1);
+                return dir + binName;
+            }
+        }
+    }
+    return "";
+}
+
 // ── Main ──
 
 static void printUsage(const char *prog) {
@@ -1536,7 +1674,9 @@ static void printUsage(const char *prog) {
     printf("  --export-srt <path>   Export subtitles to SRT file\n");
     printf("  --no-play             Don't play audio (just export)\n");
     printf("  --no-sdl              Force terminal rendering (no SDL2 window)\n");
+    printf("  --disc-file <path>    File to extract from disc image (default: MGS/VOX.DAT)\n");
     printf("  --info                Show file info only\n");
+    printf("\nDisc images (.bin/.cue/.iso) are supported directly.\n");
 }
 
 static bool isArchive(const std::string &path) {
@@ -1555,6 +1695,7 @@ int main(int argc, char *argv[]) {
     std::string inputPath = argv[1];
     std::string exportWavPath, exportSrtPath;
     std::string facesDir;
+    std::string discFile = "MGS/VOX.DAT";
     bool useLang1 = false, useLang2 = false;
     bool noPlay = false, infoOnly = false;
     bool listBanks = false;
@@ -1567,6 +1708,7 @@ int main(int argc, char *argv[]) {
         else if (arg == "--export-wav" && i + 1 < argc) exportWavPath = argv[++i];
         else if (arg == "--export-srt" && i + 1 < argc) exportSrtPath = argv[++i];
         else if (arg == "--faces" && i + 1 < argc) facesDir = argv[++i];
+        else if (arg == "--disc-file" && i + 1 < argc) discFile = argv[++i];
         else if (arg == "--no-play") noPlay = true;
         else if (arg == "--no-sdl") g_noSDL = true;
         else if (arg == "--info") infoOnly = true;
@@ -1589,6 +1731,97 @@ int main(int argc, char *argv[]) {
     }
     if (!g_facesDir.empty()) {
         loadAllFaces();
+    }
+
+    // ── Disc image mode ──
+    if (isDiscImage(inputPath)) {
+        std::string binPath = inputPath;
+        // If .cue, extract .bin path
+        std::string upperPath = inputPath;
+        std::transform(upperPath.begin(), upperPath.end(), upperPath.begin(), ::toupper);
+        if (upperPath.size() >= 4 && upperPath.substr(upperPath.size() - 4) == ".CUE") {
+            binPath = parseCueFile(inputPath);
+            if (binPath.empty()) {
+                fprintf(stderr, "Failed to parse .cue file: %s\n", inputPath.c_str());
+                return 1;
+            }
+        }
+
+        DiscImage disc;
+        disc.fp = fopen(binPath.c_str(), "rb");
+        if (!disc.fp) {
+            fprintf(stderr, "Failed to open disc image: %s\n", binPath.c_str());
+            return 1;
+        }
+
+        if (!discDetectFormat(disc)) {
+            fprintf(stderr, "Not a valid ISO9660 disc image: %s\n", binPath.c_str());
+            fclose(disc.fp);
+            return 1;
+        }
+        fprintf(stderr, "Disc image: %s (sector=%d, data offset=%d)\n",
+                binPath.c_str(), disc.sectorSize, disc.dataOffset);
+
+        auto file = discFindFile(disc, discFile);
+        if (file.size == 0) {
+            fprintf(stderr, "File not found on disc: %s\n", discFile.c_str());
+            fclose(disc.fp);
+            return 1;
+        }
+        fprintf(stderr, "Found %s: LBA=%u, size=%.1f MB\n",
+                discFile.c_str(), file.lba, file.size / (1024.0 * 1024.0));
+
+        fprintf(stderr, "Reading from disc...\n");
+        auto fileData = discReadFile(disc, file);
+        fclose(disc.fp);
+
+        fprintf(stderr, "Scanning banks...\n");
+        auto banks = scanArchive(fileData);
+        fprintf(stderr, "Found %zu conversations\n", banks.size());
+
+        if (banks.empty()) return 1;
+
+        std::string archiveName = discFile;
+        auto slash = archiveName.find_last_of("/\\");
+        if (slash != std::string::npos) archiveName = archiveName.substr(slash + 1);
+
+        if (listBanks) {
+            printf("%-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Rate", "Ch", "Characters", "Captions");
+            for (size_t i = 0; i < banks.size(); i++) {
+                auto &b = banks[i];
+                std::string charaStr;
+                for (size_t c = 0; c < b.charas.size(); c++) {
+                    if (c > 0) charaStr += ", ";
+                    charaStr += b.charas[c];
+                }
+                if (charaStr.empty()) charaStr = "-";
+                printf("%-6zu  %-6d  %-4d  %-40s  %d\n",
+                       i, b.sampleRate, b.channels, charaStr.c_str(),
+                       b.numCaptionsLang1 + b.numCaptionsLang2);
+            }
+            return 0;
+        }
+
+        if (bankNum >= 0) {
+            if (bankNum >= (int)banks.size()) {
+                fprintf(stderr, "Bank %d out of range (0-%zu)\n", bankNum, banks.size() - 1);
+                return 1;
+            }
+            auto &b = banks[bankNum];
+            std::vector<uint8_t> bankData(fileData.begin() + b.offset,
+                                          fileData.begin() + b.offset + b.size);
+            VoxData vox;
+            char bankName[32];
+            snprintf(bankName, sizeof(bankName), "bank_%d.vox", bankNum);
+            if (!parseVoxBuffer(bankData, bankName, vox)) return 1;
+            printf("Bank %d: %dHz / %s\n", bankNum, vox.sampleRate,
+                   vox.channels < 2 ? "Mono" : "Stereo");
+            if (!noPlay && !infoOnly) { clearScreen(); playVox(vox, useLang1, useLang2); }
+            return 0;
+        }
+
+        archiveBrowser(archiveName, fileData, banks, useLang1, useLang2);
+        return 0;
     }
 
     // ── Archive mode ──
