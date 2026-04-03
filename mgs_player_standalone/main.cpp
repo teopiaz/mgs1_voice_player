@@ -1183,8 +1183,34 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) g_stopPlayback = true;
             if (ev.type == SDL_KEYDOWN) {
-                if (ev.key.keysym.sym == SDLK_q || ev.key.keysym.sym == SDLK_ESCAPE)
+                auto sym = ev.key.keysym.sym;
+                if (sym == SDLK_q || sym == SDLK_ESCAPE)
                     g_stopPlayback = true;
+                else if (sym == SDLK_RIGHT || sym == SDLK_n) {
+                    // Skip to next caption
+                    ma_uint64 cur;
+                    ma_decoder_get_cursor_in_pcm_frames(&decoder, &cur);
+                    int nowMs = (int)((double)cur / decoder.outputSampleRate * 1000);
+                    for (auto &c : captions) {
+                        if (c.timeMs > nowMs + 100) {
+                            ma_uint64 target = (ma_uint64)((double)c.timeMs / 1000.0 * decoder.outputSampleRate);
+                            ma_decoder_seek_to_pcm_frame(&decoder, target);
+                            break;
+                        }
+                    }
+                } else if (sym == SDLK_LEFT) {
+                    // Go back to previous caption
+                    ma_uint64 cur;
+                    ma_decoder_get_cursor_in_pcm_frames(&decoder, &cur);
+                    int nowMs = (int)((double)cur / decoder.outputSampleRate * 1000);
+                    int prevTime = 0;
+                    for (auto &c : captions) {
+                        if (c.timeMs >= nowMs - 200) break;
+                        prevTime = c.timeMs;
+                    }
+                    ma_uint64 target = (ma_uint64)((double)prevTime / 1000.0 * decoder.outputSampleRate);
+                    ma_decoder_seek_to_pcm_frame(&decoder, target);
+                }
             }
         }
         if (g_stopPlayback) break;
