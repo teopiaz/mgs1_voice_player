@@ -1,0 +1,1069 @@
+/*
+ * MGS1 Voice Player - Standalone (no Qt)
+ * Plays .vox/.dmo files and browses VOX.DAT archives from Metal Gear Solid.
+ *
+ * Based on:
+ * - https://github.com/metalgeardev/MGS1/blob/master/unDemoVox.rb by SecaProject
+ * - https://github.com/ColdSauce/psxsdk/blob/master/tools/vag2wav.c
+ */
+
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
+#include "font.h"
+
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <iostream>
+#include <algorithm>
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <csignal>
+#include <termios.h>
+#include <unistd.h>
+
+// ── Byte access helpers ──
+
+#define GetChar(data, offset)  ((unsigned char)(data)[offset])
+#define GetShort(data, offset) (*(unsigned short*)&(data)[offset])
+#define GetInt(data, offset)   (*(unsigned int*)&(data)[offset])
+#define GetStr(data, offset)   ((const char*)&(data)[offset])
+#define GetHighNibble(byte)    ((byte >> 4) & 0xF)
+#define GetLowNibble(byte)     ((byte >> 0) & 0xF)
+
+static inline uint16_t fromBigEndian16(uint16_t v) {
+    return (v >> 8) | (v << 8);
+}
+
+// ── VOX format enums ──
+
+enum VoxCodes {
+    Sound = 1, Lang1Header, Lang1Captions, Lang2Header,
+    Demo, Lang2Captions, Unk, Init = 16, End = 240
+};
+
+enum AnimCodes {
+    Sleep = 1, CharaName = 2, CharaTrack = 4,
+    AnimEyes = 8, AnimLips1 = 9, AnimLips2 = 10,
+    AnimLips3 = 11, AnimLips4 = 12
+};
+
+// ── Data structures ──
+
+struct Caption {
+    int timeMs;
+    int durationMs;
+    std::string text;
+};
+
+struct TrackChange {
+    int index;
+    int timeMs;
+    int durationMs;
+};
+
+struct VoxData {
+    int sampleRate = 0;
+    int channels = 0;
+    std::string fileName;
+    std::vector<uint8_t> wavData;
+    std::vector<Caption> captionsLang1;
+    std::vector<Caption> captionsLang2;
+    std::vector<TrackChange> trackChangesLang1;
+    std::vector<TrackChange> trackChangesLang2;
+    std::vector<std::string> charas;
+};
+
+// Entry in a VOX.DAT archive index
+struct BankEntry {
+    size_t offset;
+    size_t size;
+    int sampleRate;
+    int channels;
+    std::vector<std::string> charas;
+    int numCaptionsLang1;
+    int numCaptionsLang2;
+};
+
+// ── VAG to WAV converter ──
+
+struct VagHeader {
+    char     magic[4];
+    uint32_t version;
+    uint32_t reserved;
+    uint32_t dataSize;
+    uint32_t sampleRate;
+    char     reserved2[10];
+    uint16_t channels;
+    char     name[16];
+    uint32_t reserved3[4];
+};
+
+static void writeLE16(std::vector<uint8_t> &out, uint16_t v) {
+    out.push_back(v & 0xff);
+    out.push_back((v >> 8) & 0xff);
+}
+
+static void writeLE32(std::vector<uint8_t> &out, uint32_t v) {
+    out.push_back(v & 0xff);
+    out.push_back((v >> 8) & 0xff);
+    out.push_back((v >> 16) & 0xff);
+    out.push_back((v >> 24) & 0xff);
+}
+
+static void writeLE32At(std::vector<uint8_t> &out, size_t pos, uint32_t v) {
+    out[pos]   = v & 0xff;
+    out[pos+1] = (v >> 8) & 0xff;
+    out[pos+2] = (v >> 16) & 0xff;
+    out[pos+3] = (v >> 24) & 0xff;
+}
+
+static std::vector<uint8_t> vagToWav(const std::vector<uint8_t> &vag) {
+    double f[5][2] = {
+        { 0.0, 0.0 },
+        { 60.0 / 64.0,  0.0 },
+        { 115.0 / 64.0, -52.0 / 64.0 },
+        { 98.0 / 64.0,  -55.0 / 64.0 },
+        { 122.0 / 64.0, -60.0 / 64.0 }
+    };
+
+    if (vag.size() < 48 || memcmp(vag.data(), "VAGp", 4) != 0) {
+        fprintf(stderr, "Not VAG format\n");
+        return {};
+    }
+
+    uint32_t dataSize = (vag[12] << 24) | (vag[13] << 16) | (vag[14] << 8) | vag[15];
+    uint32_t sampFreq = (vag[16] << 24) | (vag[17] << 16) | (vag[18] << 8) | vag[19];
+
+    std::vector<uint8_t> pcm;
+    pcm.push_back('R'); pcm.push_back('I'); pcm.push_back('F'); pcm.push_back('F');
+    writeLE32(pcm, 0);
+    pcm.push_back('W'); pcm.push_back('A'); pcm.push_back('V'); pcm.push_back('E');
+    pcm.push_back('f'); pcm.push_back('m'); pcm.push_back('t'); pcm.push_back(' ');
+    writeLE32(pcm, 16);
+    writeLE16(pcm, 1);
+    writeLE16(pcm, 1);
+    writeLE32(pcm, sampFreq);
+    writeLE32(pcm, sampFreq * 2);
+    writeLE16(pcm, 2);
+    writeLE16(pcm, 16);
+    pcm.push_back('d'); pcm.push_back('a'); pcm.push_back('t'); pcm.push_back('a');
+    writeLE32(pcm, 0);
+
+    double s_1 = 0.0, s_2 = 0.0;
+    double samples[28];
+    size_t offset = 64;
+
+    while (offset < (dataSize + 48) && offset + 1 < vag.size()) {
+        int predict_nr = vag[offset++];
+        int shift_factor = predict_nr & 0xf;
+        predict_nr >>= 4;
+        int flags = vag[offset++];
+        if (flags == 7) break;
+
+        for (int i = 0; i < 28 && offset < vag.size(); i += 2) {
+            int d = vag[offset++];
+            int s = (d & 0xf) << 12;
+            if (s & 0x8000) s |= 0xffff0000;
+            samples[i] = (double)(s >> shift_factor);
+            s = (d & 0xf0) << 8;
+            if (s & 0x8000) s |= 0xffff0000;
+            samples[i+1] = (double)(s >> shift_factor);
+        }
+
+        for (int i = 0; i < 28; i++) {
+            samples[i] = samples[i] + s_1 * f[predict_nr][0] + s_2 * f[predict_nr][1];
+            s_2 = s_1;
+            s_1 = samples[i];
+            int d = (int)(samples[i] + 0.5);
+            pcm.push_back(d & 0xff);
+            pcm.push_back((d >> 8) & 0xff);
+        }
+    }
+
+    uint32_t sz = pcm.size();
+    writeLE32At(pcm, 4, sz - 8);
+    writeLE32At(pcm, 40, sz - 44);
+    return pcm;
+}
+
+static std::vector<uint8_t> buildVag(const std::vector<uint8_t> &vagData, const std::string &name, int channels, int sampleRate) {
+    VagHeader hdr = {};
+    memcpy(hdr.magic, "VAGp", 4);
+    uint32_t ver = 3;
+    hdr.version = __builtin_bswap32(ver);
+    uint32_t ds = (uint32_t)vagData.size();
+    hdr.dataSize = __builtin_bswap32(ds);
+    uint32_t sr = (uint32_t)sampleRate;
+    hdr.sampleRate = __builtin_bswap32(sr);
+    hdr.channels = channels;
+    std::string n = name;
+    if (n.length() > 15) n = n.substr(0, 15);
+    strncpy(hdr.name, n.c_str(), 16);
+
+    std::vector<uint8_t> vag((uint8_t*)&hdr, (uint8_t*)&hdr + sizeof(hdr));
+    vag.insert(vag.end(), vagData.begin(), vagData.end());
+    return vag;
+}
+
+static std::vector<uint8_t> monoVagToWav(const std::vector<uint8_t> &vagData, const std::string &name, int channels, int sampleRate) {
+    auto vag = buildVag(vagData, name, channels, sampleRate);
+    return vagToWav(vag);
+}
+
+static std::vector<uint8_t> mergeMonoToStereo(const std::vector<uint8_t> &leftWav, const std::vector<uint8_t> &rightWav, int sampleRate) {
+    if (leftWav.size() < 44 || rightWav.size() < 44) return {};
+
+    std::vector<uint8_t> leftData(leftWav.begin() + 44, leftWav.end());
+    std::vector<uint8_t> rightData(rightWav.begin() + 44, rightWav.end());
+
+    if (leftData.size() != rightData.size()) {
+        fprintf(stderr, "Mono WAV files must have the same sample count.\n");
+        return {};
+    }
+
+    uint32_t dataSize = leftData.size() * 2;
+    uint32_t byteRate = sampleRate * 2 * 16 / 8;
+
+    std::vector<uint8_t> wav;
+    wav.push_back('R'); wav.push_back('I'); wav.push_back('F'); wav.push_back('F');
+    writeLE32(wav, dataSize + 36);
+    wav.push_back('W'); wav.push_back('A'); wav.push_back('V'); wav.push_back('E');
+    wav.push_back('f'); wav.push_back('m'); wav.push_back('t'); wav.push_back(' ');
+    writeLE32(wav, 16);
+    writeLE16(wav, 1);
+    writeLE16(wav, 2);
+    writeLE32(wav, sampleRate);
+    writeLE32(wav, byteRate);
+    writeLE16(wav, 4);
+    writeLE16(wav, 16);
+    wav.push_back('d'); wav.push_back('a'); wav.push_back('t'); wav.push_back('a');
+    writeLE32(wav, dataSize);
+
+    for (size_t i = 0; i < leftData.size(); i += 2) {
+        wav.push_back(leftData[i]);
+        wav.push_back(leftData[i+1]);
+        wav.push_back(rightData[i]);
+        wav.push_back(rightData[i+1]);
+    }
+    return wav;
+}
+
+static std::vector<uint8_t> stereoVagToWav(const std::vector<uint8_t> &left, const std::vector<uint8_t> &right, const std::string &name, int channels, int sampleRate) {
+    auto wavLeft = monoVagToWav(left, name, channels, sampleRate);
+    auto wavRight = monoVagToWav(right, name, channels, sampleRate);
+    return mergeMonoToStereo(wavLeft, wavRight, sampleRate);
+}
+
+// ── VOX parser ──
+
+static int getMSTime(int time, int sampleRate) {
+    if (sampleRate == 22050) return (int)(time * 40.5);
+    return time * 42;
+}
+
+static std::string resolveCharaName(uint16_t chara) {
+    switch (chara) {
+    case 0x21ca: return "SNAKE";
+    case 0x33af: return "NASTASHA";
+    case 0x3d2c: return "OTACON";
+    case 0x6588: return "CAMPBELL";
+    case 0x6c22: return "MILLER";
+    case 0x7982: return "NINJA";
+    case 0x896:
+    case 0x7c90: return "NOISY";
+    case 0x9475: return "NAOMI";
+    case 0x95f2: return "MERYL";
+    case 0x962c: return "WOLF";
+    case 0xd78a: return "MEYLING";
+    case 0xfb95: return "JIMHOUSEMA";
+    default: return "UNK";
+    }
+}
+
+static std::vector<TrackChange> readLips(const std::vector<uint8_t> &data, int i, int &trackDuration, int sampleRate, std::vector<std::string> &charas) {
+    auto lipsData = GetShort(data, i + 12);
+    int lastTrackStartTime = 0;
+    std::vector<TrackChange> trackChanges;
+    int currentTrack = 1;
+
+    for (int j = i + lipsData + 4; ; j++) {
+        if ((size_t)j >= data.size()) break;
+        int type = GetChar(data, j);
+        auto code = GetHighNibble(type);
+        if (code == 0) break;
+        auto value = GetLowNibble(type);
+
+        switch (code) {
+        case AnimCodes::Sleep: {
+            if ((size_t)(j+1) >= data.size()) goto lips_end;
+            auto time = GetChar(data, j + 1);
+            j++;
+            trackDuration += time;
+        } break;
+        case AnimCodes::CharaName: {
+            if ((size_t)(j+2) >= data.size()) goto lips_end;
+            auto chara = fromBigEndian16(GetShort(data, j + 1));
+            std::string name = resolveCharaName(chara);
+            j += 2;
+            if (name != "UNK") {
+                if (std::find(charas.begin(), charas.end(), name) == charas.end())
+                    charas.push_back(name);
+            }
+        } break;
+        case AnimCodes::CharaTrack: {
+            if (lastTrackStartTime == trackDuration && !trackChanges.empty())
+                trackChanges.pop_back();
+            trackChanges.push_back({
+                currentTrack,
+                getMSTime(lastTrackStartTime, sampleRate) - 500,
+                getMSTime(trackDuration - lastTrackStartTime, sampleRate)
+            });
+            lastTrackStartTime = trackDuration;
+            currentTrack = value;
+        } break;
+        case AnimCodes::AnimEyes:
+        case AnimCodes::AnimLips1:
+        case AnimCodes::AnimLips2:
+        case AnimCodes::AnimLips3:
+        case AnimCodes::AnimLips4:
+            trackDuration += value;
+            break;
+        default:
+            break;
+        }
+    }
+lips_end:
+    trackChanges.push_back({
+        currentTrack,
+        getMSTime(lastTrackStartTime, sampleRate) - 500,
+        getMSTime(trackDuration - lastTrackStartTime, sampleRate)
+    });
+    return trackChanges;
+}
+
+static std::vector<Caption> readCaptions(const std::vector<uint8_t> &data, int i, int sampleRate) {
+    std::vector<Caption> captions;
+    auto captionsData = GetShort(data, i + 14);
+
+    for (int j = i + captionsData + 4; ; ) {
+        if ((size_t)(j + 16) >= data.size()) break;
+        int captionSize = GetInt(data, j);
+        int captionTime = GetInt(data, j + 4);
+        int captionDuration = GetInt(data, j + 8);
+        std::string captionText(GetStr(data, j + 16));
+        decodeMgsString(captionText);
+
+        captions.push_back({
+            getMSTime(captionTime, sampleRate),
+            getMSTime(captionDuration, sampleRate),
+            captionText
+        });
+
+        if (captionSize == 0) break;
+        j += captionSize;
+    }
+    return captions;
+}
+
+// Parse a single vox bank from a byte buffer
+static bool parseVoxBuffer(const std::vector<uint8_t> &data, const std::string &name, VoxData &vox) {
+    vox.fileName = name;
+    std::vector<uint8_t> vagData, vagData2;
+    std::vector<TrackChange> voiceTrackChanges, radioTrackChanges;
+    std::vector<Caption> voiceCaptions, radioCaptions;
+    int trackDuration = 0;
+
+    for (size_t i = 0; i < data.size(); ) {
+        if (i + 2 >= data.size()) break;
+        auto code = GetChar(data, i);
+        auto size = GetShort(data, i + 1);
+        if (size == 0) break;
+        switch (code) {
+        case VoxCodes::Sound:
+            if ((int)size - (int)i > 8192) {
+                fprintf(stderr, "Error: Unexpected vag block size at offset %zx\n", i);
+                return false;
+            }
+            if (vox.channels < 2) {
+                if (i + size <= data.size())
+                    vagData.insert(vagData.end(), data.begin() + i + 4, data.begin() + i + size);
+            } else {
+                if (i + 4 + (size - 4) / 2 <= data.size())
+                    vagData.insert(vagData.end(), data.begin() + i + 4, data.begin() + i + 4 + (size - 4) / 2);
+                if (i + 4 + 4096 + (size - 4) / 2 <= data.size())
+                    vagData2.insert(vagData2.end(), data.begin() + i + 4 + 4096, data.begin() + i + 4 + 4096 + (size - 4) / 2);
+            }
+            break;
+        case VoxCodes::Lang1Header:
+            if (i + 12 < data.size()) {
+                switch (GetChar(data, i + 10)) {
+                case 8:  vox.sampleRate = 22050; break;
+                case 12: vox.sampleRate = 32000; break;
+                case 16: vox.sampleRate = 44100; break;
+                default: return false;
+                }
+                vox.channels = GetChar(data, i + 12);
+            }
+            break;
+        case VoxCodes::Lang1Captions: {
+            auto tc = readLips(data, i, trackDuration, vox.sampleRate, vox.charas);
+            voiceTrackChanges.insert(voiceTrackChanges.end(), tc.begin(), tc.end());
+            auto caps = readCaptions(data, i, vox.sampleRate);
+            voiceCaptions.insert(voiceCaptions.end(), caps.begin(), caps.end());
+        } break;
+        case VoxCodes::Lang2Captions: {
+            auto tc = readLips(data, i, trackDuration, vox.sampleRate, vox.charas);
+            radioTrackChanges.insert(radioTrackChanges.end(), tc.begin(), tc.end());
+            auto caps = readCaptions(data, i, vox.sampleRate);
+            radioCaptions.insert(radioCaptions.end(), caps.begin(), caps.end());
+        } break;
+        case VoxCodes::Lang2Header:
+        case VoxCodes::Demo:
+        case VoxCodes::Unk:
+        case VoxCodes::Init:
+            break;
+        case VoxCodes::End:
+            goto done;
+        default:
+            break;
+        }
+        i += size;
+    }
+done:
+    vox.captionsLang1 = radioCaptions;
+    vox.captionsLang2 = voiceCaptions;
+    vox.trackChangesLang1 = radioTrackChanges;
+    vox.trackChangesLang2 = voiceTrackChanges;
+
+    std::string vagName = name;
+    auto dot = vagName.find_last_of('.');
+    if (dot != std::string::npos) vagName = vagName.substr(0, dot);
+    if (vagName.length() > 11) vagName = vagName.substr(0, 11);
+    vagName += ".vag";
+
+    if (vox.channels < 2) {
+        vox.wavData = monoVagToWav(vagData, vagName, vox.channels, vox.sampleRate);
+    } else {
+        vox.wavData = stereoVagToWav(vagData, vagData2, vagName, vox.channels, vox.sampleRate);
+    }
+
+    return !vox.wavData.empty();
+}
+
+static bool parseVoxFile(const std::string &path, VoxData &vox) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        fprintf(stderr, "Failed to open: %s\n", path.c_str());
+        return false;
+    }
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)),
+                               std::istreambuf_iterator<char>());
+    file.close();
+
+    auto slash = path.find_last_of("/\\");
+    std::string name = (slash != std::string::npos) ? path.substr(slash + 1) : path;
+    return parseVoxBuffer(data, name, vox);
+}
+
+// ── VOX.DAT archive scanner ──
+
+// Quick-scan a bank to extract metadata without building WAV
+static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, size_t bankEnd) {
+    BankEntry entry;
+    entry.offset = bankStart;
+    entry.size = bankEnd - bankStart;
+    entry.sampleRate = 0;
+    entry.channels = 0;
+    entry.numCaptionsLang1 = 0;
+    entry.numCaptionsLang2 = 0;
+
+    for (size_t i = bankStart; i < bankEnd; ) {
+        if (i + 2 >= data.size()) break;
+        auto code = GetChar(data, i);
+        auto size = GetShort(data, i + 1);
+        if (size == 0) break;
+
+        switch (code) {
+        case VoxCodes::Lang1Header:
+            if (i + 12 < data.size()) {
+                switch (GetChar(data, i + 10)) {
+                case 8:  entry.sampleRate = 22050; break;
+                case 12: entry.sampleRate = 32000; break;
+                case 16: entry.sampleRate = 44100; break;
+                }
+                entry.channels = GetChar(data, i + 12);
+            }
+            break;
+        case VoxCodes::Lang1Captions:
+        case VoxCodes::Lang2Captions: {
+            // Scan for character names in lip data
+            if (i + 14 < data.size() && entry.sampleRate > 0) {
+                auto lipsData = GetShort(data, i + 12);
+                for (size_t j = i + lipsData + 4; j < i + size && j < data.size(); j++) {
+                    int type = GetChar(data, j);
+                    auto c = GetHighNibble(type);
+                    if (c == 0) break;
+                    if (c == AnimCodes::Sleep) { j++; continue; }
+                    if (c == AnimCodes::CharaName && j + 2 < data.size()) {
+                        auto chara = fromBigEndian16(GetShort(data, j + 1));
+                        std::string name = resolveCharaName(chara);
+                        if (name != "UNK" && std::find(entry.charas.begin(), entry.charas.end(), name) == entry.charas.end())
+                            entry.charas.push_back(name);
+                        j += 2;
+                        continue;
+                    }
+                }
+                // Count captions
+                auto captionsData = GetShort(data, i + 14);
+                int count = 0;
+                for (size_t j = i + captionsData + 4; j + 16 < data.size(); ) {
+                    int captionSize = GetInt(data, j);
+                    count++;
+                    if (captionSize == 0) break;
+                    j += captionSize;
+                }
+                if (code == VoxCodes::Lang1Captions)
+                    entry.numCaptionsLang2 = count; // voice captions → lang2
+                else
+                    entry.numCaptionsLang1 = count; // radio captions → lang1
+            }
+        } break;
+        case VoxCodes::End:
+            return entry;
+        default:
+            break;
+        }
+        i += size;
+    }
+    return entry;
+}
+
+static std::vector<BankEntry> scanArchive(const std::vector<uint8_t> &data) {
+    std::vector<BankEntry> banks;
+    size_t bankStart = 0;
+
+    for (size_t i = 0; i < data.size(); ) {
+        if (i + 2 >= data.size()) break;
+        auto code = GetChar(data, i);
+        auto size = GetShort(data, i + 1);
+        if (size == 0) break;
+
+        if (code == VoxCodes::Init) {
+            // Check if this is a new bank (init with ready=1)
+            if (i + 7 < data.size() && GetInt(data, i + 4) == 1) {
+                bankStart = i;
+            }
+        }
+
+        if (code == VoxCodes::End) {
+            banks.push_back(scanBank(data, bankStart, i + size));
+            i += size;
+            // Sector-align to 2048
+            if (i % 2048 != 0)
+                i += 2048 - (i % 2048);
+            bankStart = i;
+        } else {
+            i += size;
+        }
+    }
+    return banks;
+}
+
+// ── Export helpers ──
+
+static bool exportWav(const VoxData &vox, const std::string &path) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write((const char*)vox.wavData.data(), vox.wavData.size());
+    return true;
+}
+
+static std::string msToTimestamp(int ms) {
+    int hours = ms / 3600000;
+    int minutes = (ms % 3600000) / 60000;
+    int seconds = (ms % 60000) / 1000;
+    int millis = ms % 1000;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis);
+    return buf;
+}
+
+static bool exportSrt(const VoxData &vox, const std::string &path) {
+    auto &captions = vox.captionsLang2;
+    std::ofstream f(path);
+    if (!f) return false;
+    for (size_t i = 0; i < captions.size(); i++) {
+        f << (i + 1) << "\n";
+        f << msToTimestamp(captions[i].timeMs) << " --> " << msToTimestamp(captions[i].timeMs + captions[i].durationMs) << "\n";
+        f << captions[i].text << "\n\n";
+    }
+    return true;
+}
+
+// ── Terminal playback ──
+
+static std::atomic<bool> g_running{true};
+static std::atomic<bool> g_stopPlayback{false};
+
+static void signalHandler(int) {
+    g_running = false;
+    g_stopPlayback = true;
+}
+
+static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
+    auto &captions = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
+                     ? vox.captionsLang1 : vox.captionsLang2;
+    auto &trackChanges = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
+                         ? vox.trackChangesLang1 : vox.trackChangesLang2;
+
+    ma_decoder decoder;
+    ma_decoder_config decoderConfig = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_result result = ma_decoder_init_memory(vox.wavData.data(), vox.wavData.size(), &decoderConfig, &decoder);
+    if (result != MA_SUCCESS) {
+        fprintf(stderr, "Failed to init audio decoder: %d\n", result);
+        return false;
+    }
+
+    ma_device_config deviceConfig = ma_device_config_init(ma_device_type_playback);
+    deviceConfig.playback.format   = decoder.outputFormat;
+    deviceConfig.playback.channels = decoder.outputChannels;
+    deviceConfig.sampleRate        = decoder.outputSampleRate;
+    deviceConfig.dataCallback      = [](ma_device *device, void *output, const void *, ma_uint32 frameCount) {
+        ma_decoder *dec = (ma_decoder*)device->pUserData;
+        ma_decoder_read_pcm_frames(dec, output, frameCount, NULL);
+    };
+    deviceConfig.pUserData = &decoder;
+
+    ma_device device;
+    result = ma_device_init(NULL, &deviceConfig, &device);
+    if (result != MA_SUCCESS) {
+        fprintf(stderr, "Failed to init audio device: %d\n", result);
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+
+    result = ma_device_start(&device);
+    if (result != MA_SUCCESS) {
+        fprintf(stderr, "Failed to start audio device: %d\n", result);
+        ma_device_uninit(&device);
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+
+    ma_uint64 totalFrames;
+    ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames);
+    int totalMs = (int)((double)totalFrames / decoder.outputSampleRate * 1000);
+
+    printf("  Playing (%d:%02d) - press 'q' to stop\n\n",
+           totalMs / 60000, (totalMs % 60000) / 1000);
+
+    // Set terminal to raw mode for non-blocking key read
+    struct termios oldt, newt;
+    tcgetattr(STDIN_FILENO, &oldt);
+    newt = oldt;
+    newt.c_lflag &= ~(ICANON | ECHO);
+    newt.c_cc[VMIN] = 0;
+    newt.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+
+    g_stopPlayback = false;
+    std::string lastCaption;
+    std::string lastSpeaker;
+
+    while (g_running && !g_stopPlayback) {
+        // Check for keypress
+        char ch;
+        if (read(STDIN_FILENO, &ch, 1) == 1) {
+            if (ch == 'q' || ch == 'Q' || ch == 27) { // q or ESC
+                break;
+            }
+        }
+
+        ma_uint64 cursor;
+        ma_decoder_get_cursor_in_pcm_frames(&decoder, &cursor);
+        int posMs = (int)((double)cursor / decoder.outputSampleRate * 1000);
+
+        if (posMs >= totalMs) break;
+
+        std::string speaker;
+        for (auto &tc : trackChanges) {
+            if (posMs >= tc.timeMs && posMs <= tc.timeMs + tc.durationMs) {
+                int idx = tc.index - 1;
+                if (idx >= 0 && idx < (int)vox.charas.size())
+                    speaker = vox.charas[idx];
+                break;
+            }
+        }
+
+        std::string caption;
+        for (auto &c : captions) {
+            if (posMs >= c.timeMs && posMs <= c.timeMs + c.durationMs) {
+                caption = c.text;
+                break;
+            }
+        }
+
+        if (caption != lastCaption || speaker != lastSpeaker) {
+            printf("\r\033[K");
+            if (!caption.empty()) {
+                if (!speaker.empty())
+                    printf("  [%s] %s", speaker.c_str(), caption.c_str());
+                else
+                    printf("  %s", caption.c_str());
+            }
+            fflush(stdout);
+            lastCaption = caption;
+            lastSpeaker = speaker;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    printf("\r\033[K\n");
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+
+    ma_device_uninit(&device);
+    ma_decoder_uninit(&decoder);
+    return true;
+}
+
+// ── Interactive archive browser ──
+
+static void clearScreen() {
+    printf("\033[2J\033[H");
+}
+
+static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &fileData,
+                           const std::vector<BankEntry> &banks, bool useLang1, bool useLang2) {
+    int selected = 0;
+    int scrollOffset = 0;
+    const int pageSize = 20;
+
+    // Set terminal to raw mode
+    struct termios oldt, newt;
+    tcgetattr(STDIN_FILENO, &oldt);
+    newt = oldt;
+    newt.c_lflag &= ~(ICANON | ECHO);
+    newt.c_cc[VMIN] = 1;
+    newt.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+
+    while (g_running) {
+        clearScreen();
+        printf("MGS1 Voice Player - %s (%zu conversations)\n", path.c_str(), banks.size());
+        printf("──────────────────────────────────────────────────────────────────────\n");
+        printf("  %-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Rate", "Ch", "Characters", "Captions");
+        printf("──────────────────────────────────────────────────────────────────────\n");
+
+        int end = std::min((int)banks.size(), scrollOffset + pageSize);
+        for (int i = scrollOffset; i < end; i++) {
+            auto &b = banks[i];
+            std::string charaStr;
+            for (size_t c = 0; c < b.charas.size(); c++) {
+                if (c > 0) charaStr += ", ";
+                charaStr += b.charas[c];
+            }
+            if (charaStr.length() > 38) charaStr = charaStr.substr(0, 38) + "..";
+            if (charaStr.empty()) charaStr = "-";
+
+            int totalCaptions = b.numCaptionsLang1 + b.numCaptionsLang2;
+
+            if (i == selected)
+                printf("\033[7m");  // inverse video for selection
+
+            printf("  %-6d  %-6d  %-4d  %-40s  %d\n",
+                   i, b.sampleRate, b.channels, charaStr.c_str(), totalCaptions);
+
+            if (i == selected)
+                printf("\033[0m");
+        }
+
+        printf("──────────────────────────────────────────────────────────────────────\n");
+        printf(" [Up/Down] Navigate  [Enter] Play  [g] Go to #  [q] Quit\n");
+        printf(" Showing %d-%d of %zu\n", scrollOffset, end - 1, banks.size());
+
+        char ch;
+        if (read(STDIN_FILENO, &ch, 1) != 1) continue;
+
+        if (ch == 'q' || ch == 'Q') {
+            break;
+        } else if (ch == '\n' || ch == '\r') {
+            // Play selected bank
+            auto &b = banks[selected];
+            std::vector<uint8_t> bankData(fileData.begin() + b.offset,
+                                          fileData.begin() + b.offset + b.size);
+            VoxData vox;
+            char bankName[32];
+            snprintf(bankName, sizeof(bankName), "bank_%d.vox", selected);
+
+            clearScreen();
+            printf("Bank %d", selected);
+            if (!b.charas.empty()) {
+                printf(" - ");
+                for (size_t c = 0; c < b.charas.size(); c++) {
+                    if (c > 0) printf(", ");
+                    printf("%s", b.charas[c].c_str());
+                }
+            }
+            printf("\n");
+            printf("  %dHz / %s\n", b.sampleRate, b.channels < 2 ? "Mono" : "Stereo");
+
+            if (parseVoxBuffer(bankData, bankName, vox)) {
+                // Non-blocking stdin for playback
+                newt.c_cc[VMIN] = 0;
+                newt.c_cc[VTIME] = 0;
+                tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+
+                playVox(vox, useLang1, useLang2);
+
+                // Back to blocking for menu
+                newt.c_cc[VMIN] = 1;
+                newt.c_cc[VTIME] = 0;
+                tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+            } else {
+                printf("  Failed to parse bank %d\n", selected);
+                printf("  Press any key...\n");
+                read(STDIN_FILENO, &ch, 1);
+            }
+        } else if (ch == 'g' || ch == 'G') {
+            // Go to bank number
+            printf("\n Go to bank #: ");
+            tcsetattr(STDIN_FILENO, TCSANOW, &oldt); // restore echo for input
+            char buf[16];
+            if (fgets(buf, sizeof(buf), stdin)) {
+                int n = atoi(buf);
+                if (n >= 0 && n < (int)banks.size()) {
+                    selected = n;
+                    scrollOffset = std::max(0, selected - pageSize / 2);
+                }
+            }
+            tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+        } else if (ch == 27) {
+            // Escape sequence (arrow keys)
+            char seq[2];
+            if (read(STDIN_FILENO, &seq[0], 1) != 1) continue;
+            if (read(STDIN_FILENO, &seq[1], 1) != 1) continue;
+            if (seq[0] == '[') {
+                switch (seq[1]) {
+                case 'A': // Up
+                    if (selected > 0) selected--;
+                    if (selected < scrollOffset) scrollOffset = selected;
+                    break;
+                case 'B': // Down
+                    if (selected < (int)banks.size() - 1) selected++;
+                    if (selected >= scrollOffset + pageSize)
+                        scrollOffset = selected - pageSize + 1;
+                    break;
+                case '5': // Page Up
+                    read(STDIN_FILENO, &ch, 1); // consume '~'
+                    selected = std::max(0, selected - pageSize);
+                    scrollOffset = std::max(0, scrollOffset - pageSize);
+                    if (selected < scrollOffset) scrollOffset = selected;
+                    break;
+                case '6': // Page Down
+                    read(STDIN_FILENO, &ch, 1); // consume '~'
+                    selected = std::min((int)banks.size() - 1, selected + pageSize);
+                    if (selected >= scrollOffset + pageSize)
+                        scrollOffset = selected - pageSize + 1;
+                    break;
+                }
+            }
+        } else if (ch == 'k' || ch == 'K') {
+            if (selected > 0) selected--;
+            if (selected < scrollOffset) scrollOffset = selected;
+        } else if (ch == 'j' || ch == 'J') {
+            if (selected < (int)banks.size() - 1) selected++;
+            if (selected >= scrollOffset + pageSize)
+                scrollOffset = selected - pageSize + 1;
+        }
+    }
+
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    clearScreen();
+}
+
+// ── Main ──
+
+static void printUsage(const char *prog) {
+    printf("MGS1 Voice Player (standalone)\n\n");
+    printf("Usage: %s <file.vox|file.dmo|VOX.DAT> [options]\n\n", prog);
+    printf("For .vox/.dmo files:\n");
+    printf("  Plays the conversation directly.\n\n");
+    printf("For VOX.DAT archives:\n");
+    printf("  Opens an interactive browser to select and play conversations.\n\n");
+    printf("Options:\n");
+    printf("  --lang1               Show lang1 captions (default: auto-select)\n");
+    printf("  --lang2               Show lang2 captions\n");
+    printf("  --bank <n>            Play bank #n directly (archive mode)\n");
+    printf("  --list                List all banks (archive mode)\n");
+    printf("  --export-wav <path>   Export audio to WAV file\n");
+    printf("  --export-srt <path>   Export subtitles to SRT file\n");
+    printf("  --no-play             Don't play audio (just export)\n");
+    printf("  --info                Show file info only\n");
+}
+
+static bool isArchive(const std::string &path) {
+    // Check if filename ends with .DAT (case-insensitive)
+    std::string upper = path;
+    std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+    return upper.size() >= 4 && upper.substr(upper.size() - 4) == ".DAT";
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 2) {
+        printUsage(argv[0]);
+        return 1;
+    }
+
+    std::string inputPath = argv[1];
+    std::string exportWavPath, exportSrtPath;
+    bool useLang1 = false, useLang2 = false;
+    bool noPlay = false, infoOnly = false;
+    bool listBanks = false;
+    int bankNum = -1;
+
+    for (int i = 2; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "--lang1") useLang1 = true;
+        else if (arg == "--lang2") useLang2 = true;
+        else if (arg == "--export-wav" && i + 1 < argc) exportWavPath = argv[++i];
+        else if (arg == "--export-srt" && i + 1 < argc) exportSrtPath = argv[++i];
+        else if (arg == "--no-play") noPlay = true;
+        else if (arg == "--info") infoOnly = true;
+        else if (arg == "--list") listBanks = true;
+        else if (arg == "--bank" && i + 1 < argc) bankNum = atoi(argv[++i]);
+        else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            printUsage(argv[0]);
+            return 1;
+        }
+    }
+
+    signal(SIGINT, signalHandler);
+
+    // ── Archive mode ──
+    if (isArchive(inputPath)) {
+        fprintf(stderr, "Loading archive: %s\n", inputPath.c_str());
+        std::ifstream file(inputPath, std::ios::binary);
+        if (!file) {
+            fprintf(stderr, "Failed to open: %s\n", inputPath.c_str());
+            return 1;
+        }
+        std::vector<uint8_t> fileData((std::istreambuf_iterator<char>(file)),
+                                       std::istreambuf_iterator<char>());
+        file.close();
+        fprintf(stderr, "File size: %.1f MB\n", fileData.size() / (1024.0 * 1024.0));
+
+        fprintf(stderr, "Scanning banks...\n");
+        auto banks = scanArchive(fileData);
+        fprintf(stderr, "Found %zu conversations\n", banks.size());
+
+        if (banks.empty()) {
+            fprintf(stderr, "No conversations found in archive.\n");
+            return 1;
+        }
+
+        // --list mode
+        if (listBanks) {
+            printf("%-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Rate", "Ch", "Characters", "Captions");
+            for (size_t i = 0; i < banks.size(); i++) {
+                auto &b = banks[i];
+                std::string charaStr;
+                for (size_t c = 0; c < b.charas.size(); c++) {
+                    if (c > 0) charaStr += ", ";
+                    charaStr += b.charas[c];
+                }
+                if (charaStr.empty()) charaStr = "-";
+                printf("%-6zu  %-6d  %-4d  %-40s  %d\n",
+                       i, b.sampleRate, b.channels, charaStr.c_str(),
+                       b.numCaptionsLang1 + b.numCaptionsLang2);
+            }
+            return 0;
+        }
+
+        // --bank N mode: play specific bank
+        if (bankNum >= 0) {
+            if (bankNum >= (int)banks.size()) {
+                fprintf(stderr, "Bank %d out of range (0-%zu)\n", bankNum, banks.size() - 1);
+                return 1;
+            }
+            auto &b = banks[bankNum];
+            std::vector<uint8_t> bankData(fileData.begin() + b.offset,
+                                          fileData.begin() + b.offset + b.size);
+            VoxData vox;
+            char bankName[32];
+            snprintf(bankName, sizeof(bankName), "bank_%d.vox", bankNum);
+
+            if (!parseVoxBuffer(bankData, bankName, vox)) {
+                fprintf(stderr, "Failed to parse bank %d\n", bankNum);
+                return 1;
+            }
+
+            printf("Bank %d: %dHz / %s\n", bankNum, vox.sampleRate,
+                   vox.channels < 2 ? "Mono" : "Stereo");
+            printf("Characters: ");
+            for (size_t i = 0; i < vox.charas.size(); i++) {
+                if (i > 0) printf(", ");
+                printf("%s", vox.charas[i].c_str());
+            }
+            printf("\n");
+
+            if (!exportWavPath.empty()) {
+                if (exportWav(vox, exportWavPath))
+                    printf("Exported WAV: %s\n", exportWavPath.c_str());
+            }
+            if (!exportSrtPath.empty()) {
+                if (exportSrt(vox, exportSrtPath))
+                    printf("Exported SRT: %s\n", exportSrtPath.c_str());
+            }
+            if (!noPlay && !infoOnly) {
+                playVox(vox, useLang1, useLang2);
+            }
+            return 0;
+        }
+
+        // Interactive browser (default for archives)
+        archiveBrowser(inputPath, fileData, banks, useLang1, useLang2);
+        return 0;
+    }
+
+    // ── Single file mode ──
+    VoxData vox;
+    if (!parseVoxFile(inputPath, vox)) {
+        return 1;
+    }
+
+    printf("File: %s\n", vox.fileName.c_str());
+    printf("Format: %dHz / %s\n", vox.sampleRate, vox.channels < 2 ? "Mono" : "Stereo");
+    printf("Characters: ");
+    for (size_t i = 0; i < vox.charas.size(); i++) {
+        if (i > 0) printf(", ");
+        printf("%s", vox.charas[i].c_str());
+    }
+    printf("\n");
+    printf("Captions Lang1: %zu, Lang2: %zu\n", vox.captionsLang1.size(), vox.captionsLang2.size());
+
+    if (!exportWavPath.empty()) {
+        if (exportWav(vox, exportWavPath))
+            printf("Exported WAV: %s\n", exportWavPath.c_str());
+        else
+            fprintf(stderr, "Failed to export WAV\n");
+    }
+    if (!exportSrtPath.empty()) {
+        if (exportSrt(vox, exportSrtPath))
+            printf("Exported SRT: %s\n", exportSrtPath.c_str());
+        else
+            fprintf(stderr, "Failed to export SRT\n");
+    }
+
+    if (infoOnly || noPlay) return 0;
+
+    playVox(vox, useLang1, useLang2);
+    return 0;
+}
