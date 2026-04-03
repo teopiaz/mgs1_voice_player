@@ -65,11 +65,13 @@ static std::vector<GameFace> g_gameFaces;
 static std::map<uint16_t, std::string> g_faceMapping; // code -> character name
 static std::string g_faceDatPath;
 
-// Mouth overlay textures (keyed by character name)
-static std::map<std::string, SDL_Texture*> g_mouthOpenTextures;
-static std::map<std::string, SDL_Texture*> g_mouthClosedTextures;
+// Mouth/eye overlay textures (keyed by character name)
+static std::map<std::string, SDL_Texture*> g_mouthOpenTextures;   // mouth[1] = wide open
+static std::map<std::string, SDL_Texture*> g_mouthClosedTextures; // mouth[0] = slight open
+static std::map<std::string, SDL_Texture*> g_eyeBlinkTextures;    // eyes[1] = blink
 struct MouthOverlayInfo { int x, y, width, height; };
 static std::map<std::string, MouthOverlayInfo> g_mouthOverlayInfo;
+static std::map<std::string, MouthOverlayInfo> g_eyeOverlayInfo;
 
 static void decodeFacePalette(const uint8_t *data, uint8_t rgb[256][3]) {
     for (int i = 0; i < 256; i++) {
@@ -419,6 +421,24 @@ static void initMouthTextures() {
                 }
             }
         }
+
+        // Eye blink texture (eyes[1])
+        if (gf.eyes1.width > 0 && gf.eyes1.height > 0 &&
+            (int)gf.eyes1.pixels.size() >= gf.eyes1.width * gf.eyes1.height * 3) {
+            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+                (void*)gf.eyes1.pixels.data(), gf.eyes1.width, gf.eyes1.height,
+                24, gf.eyes1.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+            if (surf) {
+                SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+                SDL_FreeSurface(surf);
+                if (tex) {
+                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+                    g_eyeBlinkTextures[gf.mappedName] = tex;
+                }
+            }
+            g_eyeOverlayInfo[gf.mappedName] = {gf.eyes1.x, gf.eyes1.y,
+                                                 gf.eyes1.width, gf.eyes1.height};
+        }
     }
 }
 
@@ -429,6 +449,8 @@ static void cleanupSDL() {
     g_mouthOpenTextures.clear();
     for (auto &[name, tex] : g_mouthClosedTextures) SDL_DestroyTexture(tex);
     g_mouthClosedTextures.clear();
+    for (auto &[name, tex] : g_eyeBlinkTextures) SDL_DestroyTexture(tex);
+    g_eyeBlinkTextures.clear();
     if (g_renderer) SDL_DestroyRenderer(g_renderer);
     if (g_window) SDL_DestroyWindow(g_window);
     SDL_Quit();
@@ -474,6 +496,13 @@ struct TrackChange {
     int durationMs;
 };
 
+struct LipKeyframe {
+    int timeMs;
+    int durationMs;
+    int level;      // 0=closed, 1=mouth[0], 2=mouth[1] (from AnimLips codes)
+    int trackIndex; // which character track (1-based)
+};
+
 struct VoxData {
     int sampleRate = 0;
     int channels = 0;
@@ -483,6 +512,8 @@ struct VoxData {
     std::vector<Caption> captionsLang2;
     std::vector<TrackChange> trackChangesLang1;
     std::vector<TrackChange> trackChangesLang2;
+    std::vector<LipKeyframe> lipFramesLang1;
+    std::vector<LipKeyframe> lipFramesLang2;
     std::vector<std::string> charas;
 };
 
@@ -695,10 +726,15 @@ static std::string resolveCharaName(uint16_t chara) {
     }
 }
 
-static std::vector<TrackChange> readLips(const std::vector<uint8_t> &data, int i, int &trackDuration, int sampleRate, std::vector<std::string> &charas) {
+struct LipsResult {
+    std::vector<TrackChange> trackChanges;
+    std::vector<LipKeyframe> lipFrames;
+};
+
+static LipsResult readLips(const std::vector<uint8_t> &data, int i, int &trackDuration, int sampleRate, std::vector<std::string> &charas) {
     auto lipsData = GetShort(data, i + 12);
     int lastTrackStartTime = 0;
-    std::vector<TrackChange> trackChanges;
+    LipsResult result;
     int currentTrack = 1;
 
     for (int j = i + lipsData + 4; ; j++) {
@@ -713,6 +749,8 @@ static std::vector<TrackChange> readLips(const std::vector<uint8_t> &data, int i
             if ((size_t)(j+1) >= data.size()) goto lips_end;
             auto time = GetChar(data, j + 1);
             j++;
+            result.lipFrames.push_back({getMSTime(trackDuration, sampleRate),
+                                        getMSTime(time, sampleRate), 0, currentTrack});
             trackDuration += time;
         } break;
         case AnimCodes::CharaName: {
@@ -726,9 +764,9 @@ static std::vector<TrackChange> readLips(const std::vector<uint8_t> &data, int i
             }
         } break;
         case AnimCodes::CharaTrack: {
-            if (lastTrackStartTime == trackDuration && !trackChanges.empty())
-                trackChanges.pop_back();
-            trackChanges.push_back({
+            if (lastTrackStartTime == trackDuration && !result.trackChanges.empty())
+                result.trackChanges.pop_back();
+            result.trackChanges.push_back({
                 currentTrack,
                 getMSTime(lastTrackStartTime, sampleRate) - 500,
                 getMSTime(trackDuration - lastTrackStartTime, sampleRate)
@@ -737,10 +775,20 @@ static std::vector<TrackChange> readLips(const std::vector<uint8_t> &data, int i
             currentTrack = value;
         } break;
         case AnimCodes::AnimEyes:
+            result.lipFrames.push_back({getMSTime(trackDuration, sampleRate),
+                                        getMSTime(value, sampleRate), 0, currentTrack});
+            trackDuration += value;
+            break;
         case AnimCodes::AnimLips1:
+            result.lipFrames.push_back({getMSTime(trackDuration, sampleRate),
+                                        getMSTime(value, sampleRate), 1, currentTrack});
+            trackDuration += value;
+            break;
         case AnimCodes::AnimLips2:
         case AnimCodes::AnimLips3:
         case AnimCodes::AnimLips4:
+            result.lipFrames.push_back({getMSTime(trackDuration, sampleRate),
+                                        getMSTime(value, sampleRate), 2, currentTrack});
             trackDuration += value;
             break;
         default:
@@ -748,12 +796,12 @@ static std::vector<TrackChange> readLips(const std::vector<uint8_t> &data, int i
         }
     }
 lips_end:
-    trackChanges.push_back({
+    result.trackChanges.push_back({
         currentTrack,
         getMSTime(lastTrackStartTime, sampleRate) - 500,
         getMSTime(trackDuration - lastTrackStartTime, sampleRate)
     });
-    return trackChanges;
+    return result;
 }
 
 static std::vector<Caption> readCaptions(const std::vector<uint8_t> &data, int i, int sampleRate) {
@@ -786,6 +834,7 @@ static bool parseVoxBuffer(const std::vector<uint8_t> &data, const std::string &
     std::vector<uint8_t> vagData, vagData2;
     std::vector<TrackChange> voiceTrackChanges, radioTrackChanges;
     std::vector<Caption> voiceCaptions, radioCaptions;
+    std::vector<LipKeyframe> voiceLipFrames, radioLipFrames;
     int voiceTrackDur = 0, radioTrackDur = 0;
 
     for (size_t i = 0; i < data.size(); ) {
@@ -821,14 +870,16 @@ static bool parseVoxBuffer(const std::vector<uint8_t> &data, const std::string &
             }
             break;
         case VoxCodes::Lang1Captions: {
-            auto tc = readLips(data, i, voiceTrackDur, vox.sampleRate, vox.charas);
-            voiceTrackChanges.insert(voiceTrackChanges.end(), tc.begin(), tc.end());
+            auto res = readLips(data, i, voiceTrackDur, vox.sampleRate, vox.charas);
+            voiceTrackChanges.insert(voiceTrackChanges.end(), res.trackChanges.begin(), res.trackChanges.end());
+            voiceLipFrames.insert(voiceLipFrames.end(), res.lipFrames.begin(), res.lipFrames.end());
             auto caps = readCaptions(data, i, vox.sampleRate);
             voiceCaptions.insert(voiceCaptions.end(), caps.begin(), caps.end());
         } break;
         case VoxCodes::Lang2Captions: {
-            auto tc = readLips(data, i, radioTrackDur, vox.sampleRate, vox.charas);
-            radioTrackChanges.insert(radioTrackChanges.end(), tc.begin(), tc.end());
+            auto res = readLips(data, i, radioTrackDur, vox.sampleRate, vox.charas);
+            radioTrackChanges.insert(radioTrackChanges.end(), res.trackChanges.begin(), res.trackChanges.end());
+            radioLipFrames.insert(radioLipFrames.end(), res.lipFrames.begin(), res.lipFrames.end());
             auto caps = readCaptions(data, i, vox.sampleRate);
             radioCaptions.insert(radioCaptions.end(), caps.begin(), caps.end());
         } break;
@@ -849,6 +900,8 @@ done:
     vox.captionsLang2 = voiceCaptions;
     vox.trackChangesLang1 = radioTrackChanges;
     vox.trackChangesLang2 = voiceTrackChanges;
+    vox.lipFramesLang1 = radioLipFrames;
+    vox.lipFramesLang2 = voiceLipFrames;
 
     std::string vagName = name;
     auto dot = vagName.find_last_of('.');
@@ -1200,7 +1253,8 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 const std::map<std::string, SDL_Texture*> &faceTextures,
                                 int activeTrack, int posMs, int totalMs,
                                 const std::string &caption, int scanlineY,
-                                int bankIndex = -1, bool mouthOpen = false) {
+                                int bankIndex = -1,
+                                int mouthFrame = 0, bool eyeBlink = false) {
     int winW, winH;
     SDL_GetWindowSize(window, &winW, &winH);
 
@@ -1300,25 +1354,50 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
             SDL_SetTextureColorMod(tex, 55, 65, 55);
         SDL_RenderCopy(renderer, tex, NULL, &dst);
 
-        // Mouth overlay (lip-sync)
+        // Mouth overlay (lip-sync): mouthFrame 0=base, 1=mouth[0], 2=mouth[1]
         {
             double faceScale = (double)faceH / 89.0;
-            bool showOpen = isActive && mouthOpen;
-            auto &mouthMap = showOpen ? g_mouthOpenTextures : g_mouthClosedTextures;
-            auto mt = mouthMap.find(slots[fi].name);
-            auto mi = g_mouthOverlayInfo.find(slots[fi].name);
-            if (mt != mouthMap.end() && mi != g_mouthOverlayInfo.end()) {
-                int mx = fx + border + (int)(mi->second.x * faceScale);
-                int my = fy + border + (int)(mi->second.y * faceScale);
-                int mw = (int)(mi->second.width * faceScale);
-                int mh = (int)(mi->second.height * faceScale);
-                SDL_Texture *mtex = mt->second;
-                if (isActive)
-                    SDL_SetTextureColorMod(mtex, 140, 255, 190);
-                else
-                    SDL_SetTextureColorMod(mtex, 55, 65, 55);
-                SDL_Rect mdst = {mx, my, mw, mh};
-                SDL_RenderCopy(renderer, mtex, NULL, &mdst);
+            int activeMouth = isActive ? mouthFrame : 0;
+            // mouth[0] = g_mouthClosedTextures (slight open), mouth[1] = g_mouthOpenTextures (wide open)
+            SDL_Texture *mtex = nullptr;
+            if (activeMouth == 1) {
+                auto it2 = g_mouthClosedTextures.find(slots[fi].name);
+                if (it2 != g_mouthClosedTextures.end()) mtex = it2->second;
+            } else if (activeMouth >= 2) {
+                auto it2 = g_mouthOpenTextures.find(slots[fi].name);
+                if (it2 != g_mouthOpenTextures.end()) mtex = it2->second;
+            }
+            if (mtex) {
+                auto mi = g_mouthOverlayInfo.find(slots[fi].name);
+                if (mi != g_mouthOverlayInfo.end()) {
+                    int mx = fx + border + (int)(mi->second.x * faceScale);
+                    int my = fy + border + (int)(mi->second.y * faceScale);
+                    int mw = (int)(mi->second.width * faceScale);
+                    int mh = (int)(mi->second.height * faceScale);
+                    if (isActive)
+                        SDL_SetTextureColorMod(mtex, 140, 255, 190);
+                    else
+                        SDL_SetTextureColorMod(mtex, 55, 65, 55);
+                    SDL_Rect mdst = {mx, my, mw, mh};
+                    SDL_RenderCopy(renderer, mtex, NULL, &mdst);
+                }
+            }
+        }
+
+        // Eye blink overlay
+        if (eyeBlink && isActive) {
+            double faceScale = (double)faceH / 89.0;
+            auto it2 = g_eyeBlinkTextures.find(slots[fi].name);
+            auto ei = g_eyeOverlayInfo.find(slots[fi].name);
+            if (it2 != g_eyeBlinkTextures.end() && ei != g_eyeOverlayInfo.end()) {
+                int ex = fx + border + (int)(ei->second.x * faceScale);
+                int ey = fy + border + (int)(ei->second.y * faceScale);
+                int ew = (int)(ei->second.width * faceScale);
+                int eh = (int)(ei->second.height * faceScale);
+                SDL_Texture *etex = it2->second;
+                SDL_SetTextureColorMod(etex, 140, 255, 190);
+                SDL_Rect edst = {ex, ey, ew, eh};
+                SDL_RenderCopy(renderer, etex, NULL, &edst);
             }
         }
 
@@ -1463,10 +1542,10 @@ static void signalHandler(int) {
 
 // Returns: 0=finished naturally, 1=user quit, 2=user stopped (ESC/Q)
 static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -1) {
-    auto &captions = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
-                     ? vox.captionsLang1 : vox.captionsLang2;
-    auto &trackChanges = (useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size()))
-                         ? vox.trackChangesLang1 : vox.trackChangesLang2;
+    bool pickLang1 = useLang1 || (!useLang2 && vox.captionsLang1.size() >= vox.captionsLang2.size());
+    auto &captions = pickLang1 ? vox.captionsLang1 : vox.captionsLang2;
+    auto &trackChanges = pickLang1 ? vox.trackChangesLang1 : vox.trackChangesLang2;
+    auto &lipFrames = pickLang1 ? vox.lipFramesLang1 : vox.lipFramesLang2;
 
     // Init audio
     ma_decoder decoder;
@@ -1581,9 +1660,37 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
             }
         }
 
-        bool mouthOpen = !caption.empty();
+        // Look up current lip frame for the active speaker (0=closed, 1=mouth[0], 2=mouth[1])
+        int mouthFrame = 0;
+        for (auto &lk : lipFrames) {
+            if (lk.trackIndex == activeTrack &&
+                posMs >= lk.timeMs && posMs < lk.timeMs + lk.durationMs) {
+                mouthFrame = lk.level;
+                break;
+            }
+        }
+
+        // Eye blink: periodic, 6-frame cycle (~200ms per cycle at 30fps)
+        // Random blink every 2-5 seconds
+        static int blinkTimer = 0;
+        static int blinkFrame = 0;
+        static int nextBlinkAt = 60 + rand() % 90; // frames until next blink
+        bool eyeBlink = false;
+        blinkTimer++;
+        if (blinkFrame > 0) {
+            blinkFrame++;
+            // Blink lasts 6 frames: open→closed→closed→closed→closed→open
+            eyeBlink = (blinkFrame >= 2 && blinkFrame <= 5);
+            if (blinkFrame > 6) blinkFrame = 0;
+        } else if (blinkTimer >= nextBlinkAt) {
+            blinkFrame = 1;
+            blinkTimer = 0;
+            nextBlinkAt = 60 + rand() % 90;
+        }
+
         sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
-                            stableTrack, posMs, totalMs, caption, scanlineY, bankIndex, mouthOpen);
+                            stableTrack, posMs, totalMs, caption, scanlineY, bankIndex,
+                            mouthFrame, eyeBlink);
         scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
