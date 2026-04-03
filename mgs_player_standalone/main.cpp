@@ -777,7 +777,19 @@ static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, si
     return entry;
 }
 
+static bool isVoxFormat(const std::vector<uint8_t> &data) {
+    // VOX/DEMO archives start with Init block: code=0x10, size=0x0008
+    if (data.size() < 8) return false;
+    return GetChar(data, 0) == VoxCodes::Init &&
+           GetShort(data, 1) == 8;
+}
+
 static std::vector<BankEntry> scanArchive(const std::vector<uint8_t> &data) {
+    if (!isVoxFormat(data)) {
+        fprintf(stderr, "Error: Not a VOX-format archive.\n");
+        fprintf(stderr, "Only VOX.DAT and DEMO.DAT are supported. RADIO.DAT uses a different format.\n");
+        return {};
+    }
     std::vector<BankEntry> banks;
     size_t bankStart = 0;
 
@@ -788,8 +800,9 @@ static std::vector<BankEntry> scanArchive(const std::vector<uint8_t> &data) {
         if (size == 0) break;
 
         if (code == VoxCodes::Init) {
-            // Check if this is a new bank (init with ready=1)
-            if (i + 7 < data.size() && GetInt(data, i + 4) == 1) {
+            // New bank starts at first Init after sector alignment
+            uint32_t ready = (i + 7 < data.size()) ? GetInt(data, i + 4) : 0;
+            if (ready == 1 || ready == 5) { // ready=1 (VOX audio), ready=5 (DEMO)
                 bankStart = i;
             }
         }
@@ -1507,11 +1520,12 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
 
 static void printUsage(const char *prog) {
     printf("MGS1 Voice Player (standalone)\n\n");
-    printf("Usage: %s <file.vox|file.dmo|VOX.DAT> [options]\n\n", prog);
+    printf("Usage: %s <file.vox|file.dmo|VOX.DAT|DEMO.DAT> [options]\n\n", prog);
     printf("For .vox/.dmo files:\n");
     printf("  Plays the conversation directly.\n\n");
-    printf("For VOX.DAT archives:\n");
-    printf("  Opens an interactive browser to select and play conversations.\n\n");
+    printf("For VOX.DAT / DEMO.DAT archives:\n");
+    printf("  Opens an interactive browser to select and play conversations.\n");
+    printf("  (RADIO.DAT is not supported - different format)\n\n");
     printf("Options:\n");
     printf("  --lang1               Show lang1 captions (default: auto-select)\n");
     printf("  --lang2               Show lang2 captions\n");
