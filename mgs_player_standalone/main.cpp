@@ -321,6 +321,8 @@ struct BankEntry {
     std::vector<std::string> charas;
     int numCaptionsLang1;
     int numCaptionsLang2;
+    std::string firstCaption;         // first caption text for preview
+    std::vector<std::string> allCaptions; // all captions for search
 };
 
 // ── VAG to WAV converter ──
@@ -752,19 +754,26 @@ static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, si
                         continue;
                     }
                 }
-                // Count captions
+                // Decode captions
                 auto captionsData = GetShort(data, i + 14);
                 int count = 0;
                 for (size_t j = i + captionsData + 4; j + 16 < data.size(); ) {
                     int captionSize = GetInt(data, j);
+                    std::string text(GetStr(data, j + 16));
+                    decodeMgsString(text);
+                    if (!text.empty()) {
+                        entry.allCaptions.push_back(text);
+                        if (entry.firstCaption.empty())
+                            entry.firstCaption = text;
+                    }
                     count++;
                     if (captionSize == 0) break;
                     j += captionSize;
                 }
                 if (code == VoxCodes::Lang1Captions)
-                    entry.numCaptionsLang2 = count; // voice captions → lang2
+                    entry.numCaptionsLang2 = count;
                 else
-                    entry.numCaptionsLang1 = count; // radio captions → lang1
+                    entry.numCaptionsLang1 = count;
             }
         } break;
         case VoxCodes::End:
@@ -1367,11 +1376,41 @@ static void clearScreen() {
     printf("\033[2J\033[H");
 }
 
+// Search banks by query (case-insensitive substring match on charas + captions)
+static std::vector<int> searchBanks(const std::vector<BankEntry> &banks, const std::string &query) {
+    std::string q = query;
+    std::transform(q.begin(), q.end(), q.begin(), ::tolower);
+    std::vector<int> results;
+    for (int i = 0; i < (int)banks.size(); i++) {
+        auto &b = banks[i];
+        bool match = false;
+        // Search character names
+        for (auto &name : b.charas) {
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+            if (lower.find(q) != std::string::npos) { match = true; break; }
+        }
+        // Search captions
+        if (!match) {
+            for (auto &cap : b.allCaptions) {
+                std::string lower = cap;
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+                if (lower.find(q) != std::string::npos) { match = true; break; }
+            }
+        }
+        if (match) results.push_back(i);
+    }
+    return results;
+}
+
 static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &fileData,
                            const std::vector<BankEntry> &banks, bool useLang1, bool useLang2) {
     int selected = 0;
     int scrollOffset = 0;
     const int pageSize = 20;
+    std::string searchQuery;
+    std::vector<int> filteredIndices; // empty = show all
+    int termW = getTermWidth();
 
     // Set terminal to raw mode
     struct termios oldt, newt;
@@ -1382,56 +1421,102 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
     newt.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSANOW, &newt);
 
+    auto getViewSize = [&]() -> int {
+        return filteredIndices.empty() ? (int)banks.size() : (int)filteredIndices.size();
+    };
+    auto getBankIndex = [&](int viewIdx) -> int {
+        return filteredIndices.empty() ? viewIdx : filteredIndices[viewIdx];
+    };
+
     while (g_running) {
         clearScreen();
-        printf("MGS1 Voice Player - %s (%zu conversations)\n", path.c_str(), banks.size());
+        int viewSize = getViewSize();
+        if (searchQuery.empty()) {
+            printf("MGS1 Voice Player - %s (%zu conversations)\n", path.c_str(), banks.size());
+        } else {
+            printf("MGS1 Voice Player - Search: \033[1;32m%s\033[0m (%d matches)\n",
+                   searchQuery.c_str(), viewSize);
+        }
+
+        // Column layout with caption preview
+        int previewW = std::max(0, termW - 44);
         printf("──────────────────────────────────────────────────────────────────────\n");
-        printf("  %-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Rate", "Ch", "Characters", "Captions");
+        printf("  %-6s  %-22s  %-*s\n", "Bank", "Characters", previewW, "Caption");
         printf("──────────────────────────────────────────────────────────────────────\n");
 
-        int end = std::min((int)banks.size(), scrollOffset + pageSize);
-        for (int i = scrollOffset; i < end; i++) {
-            auto &b = banks[i];
+        int end = std::min(viewSize, scrollOffset + pageSize);
+        for (int vi = scrollOffset; vi < end; vi++) {
+            int bi = getBankIndex(vi);
+            auto &b = banks[bi];
             std::string charaStr;
             for (size_t c = 0; c < b.charas.size(); c++) {
                 if (c > 0) charaStr += ", ";
                 charaStr += b.charas[c];
             }
-            if (charaStr.length() > 38) charaStr = charaStr.substr(0, 38) + "..";
+            if ((int)charaStr.length() > 20) charaStr = charaStr.substr(0, 20) + "..";
             if (charaStr.empty()) charaStr = "-";
 
-            int totalCaptions = b.numCaptionsLang1 + b.numCaptionsLang2;
+            std::string preview = b.firstCaption;
+            // Strip newlines for display
+            for (auto &c : preview) if (c == '\n') c = ' ';
+            if ((int)preview.length() > previewW - 1)
+                preview = preview.substr(0, previewW - 4) + "...";
 
-            if (i == selected)
-                printf("\033[7m");  // inverse video for selection
+            if (vi == selected)
+                printf("\033[7m");
 
-            printf("  %-6d  %-6d  %-4d  %-40s  %d\n",
-                   i, b.sampleRate, b.channels, charaStr.c_str(), totalCaptions);
+            printf("  %-6d  %-22s  %-*s\n", bi, charaStr.c_str(), previewW, preview.c_str());
 
-            if (i == selected)
+            if (vi == selected)
                 printf("\033[0m");
         }
 
         printf("──────────────────────────────────────────────────────────────────────\n");
-        printf(" [Up/Down] Navigate  [Enter] Play  [g] Go to #  [q] Quit\n");
-        printf(" Showing %d-%d of %zu\n", scrollOffset, end - 1, banks.size());
+        printf(" [Up/Down] Navigate  [Enter] Play  [/] Search  [g] Go to #  [q] Quit\n");
+        if (viewSize > 0)
+            printf(" Showing %d-%d of %d%s\n", scrollOffset, end - 1, viewSize,
+                   searchQuery.empty() ? "" : "  [ESC] Clear search");
+        else
+            printf(" No results\n");
 
         char ch;
         if (read(STDIN_FILENO, &ch, 1) != 1) continue;
 
         if (ch == 'q' || ch == 'Q') {
             break;
+        } else if (ch == '/' || ch == 'f' || ch == 'F') {
+            // Search mode
+            printf("\n Search: ");
+            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+            char buf[128];
+            if (fgets(buf, sizeof(buf), stdin)) {
+                std::string q(buf);
+                while (!q.empty() && (q.back() == '\n' || q.back() == '\r')) q.pop_back();
+                if (!q.empty()) {
+                    searchQuery = q;
+                    filteredIndices = searchBanks(banks, q);
+                    selected = 0;
+                    scrollOffset = 0;
+                } else {
+                    searchQuery.clear();
+                    filteredIndices.clear();
+                    selected = 0;
+                    scrollOffset = 0;
+                }
+            }
+            tcsetattr(STDIN_FILENO, TCSANOW, &newt);
         } else if (ch == '\n' || ch == '\r') {
-            // Play selected bank
-            auto &b = banks[selected];
+            if (viewSize == 0) continue;
+            int bi = getBankIndex(selected);
+            auto &b = banks[bi];
             std::vector<uint8_t> bankData(fileData.begin() + b.offset,
                                           fileData.begin() + b.offset + b.size);
             VoxData vox;
             char bankName[32];
-            snprintf(bankName, sizeof(bankName), "bank_%d.vox", selected);
+            snprintf(bankName, sizeof(bankName), "bank_%d.vox", bi);
 
             clearScreen();
-            printf("Bank %d", selected);
+            printf("Bank %d", bi);
             if (!b.charas.empty()) {
                 printf(" - ");
                 for (size_t c = 0; c < b.charas.size(); c++) {
@@ -1440,42 +1525,46 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
                 }
             }
             printf("\n");
-            printf("  %dHz / %s\n", b.sampleRate, b.channels < 2 ? "Mono" : "Stereo");
 
             if (parseVoxBuffer(bankData, bankName, vox)) {
-                // Non-blocking stdin for playback
                 newt.c_cc[VMIN] = 0;
                 newt.c_cc[VTIME] = 0;
                 tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-
                 playVox(vox, useLang1, useLang2);
-
-                // Back to blocking for menu
                 newt.c_cc[VMIN] = 1;
                 newt.c_cc[VTIME] = 0;
                 tcsetattr(STDIN_FILENO, TCSANOW, &newt);
             } else {
-                printf("  Failed to parse bank %d\n", selected);
+                printf("  Failed to parse bank %d\n", bi);
                 printf("  Press any key...\n");
                 read(STDIN_FILENO, &ch, 1);
             }
         } else if (ch == 'g' || ch == 'G') {
-            // Go to bank number
             printf("\n Go to bank #: ");
-            tcsetattr(STDIN_FILENO, TCSANOW, &oldt); // restore echo for input
+            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
             char buf[16];
             if (fgets(buf, sizeof(buf), stdin)) {
                 int n = atoi(buf);
                 if (n >= 0 && n < (int)banks.size()) {
+                    searchQuery.clear();
+                    filteredIndices.clear();
                     selected = n;
                     scrollOffset = std::max(0, selected - pageSize / 2);
                 }
             }
             tcsetattr(STDIN_FILENO, TCSANOW, &newt);
         } else if (ch == 27) {
-            // Escape sequence (arrow keys)
             char seq[2];
-            if (read(STDIN_FILENO, &seq[0], 1) != 1) continue;
+            if (read(STDIN_FILENO, &seq[0], 1) != 1) {
+                // Plain ESC: clear search
+                if (!searchQuery.empty()) {
+                    searchQuery.clear();
+                    filteredIndices.clear();
+                    selected = 0;
+                    scrollOffset = 0;
+                }
+                continue;
+            }
             if (read(STDIN_FILENO, &seq[1], 1) != 1) continue;
             if (seq[0] == '[') {
                 switch (seq[1]) {
@@ -1484,19 +1573,19 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
                     if (selected < scrollOffset) scrollOffset = selected;
                     break;
                 case 'B': // Down
-                    if (selected < (int)banks.size() - 1) selected++;
+                    if (selected < viewSize - 1) selected++;
                     if (selected >= scrollOffset + pageSize)
                         scrollOffset = selected - pageSize + 1;
                     break;
                 case '5': // Page Up
-                    read(STDIN_FILENO, &ch, 1); // consume '~'
+                    read(STDIN_FILENO, &ch, 1);
                     selected = std::max(0, selected - pageSize);
                     scrollOffset = std::max(0, scrollOffset - pageSize);
                     if (selected < scrollOffset) scrollOffset = selected;
                     break;
                 case '6': // Page Down
-                    read(STDIN_FILENO, &ch, 1); // consume '~'
-                    selected = std::min((int)banks.size() - 1, selected + pageSize);
+                    read(STDIN_FILENO, &ch, 1);
+                    selected = std::min(viewSize - 1, selected + pageSize);
                     if (selected >= scrollOffset + pageSize)
                         scrollOffset = selected - pageSize + 1;
                     break;
@@ -1506,7 +1595,7 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
             if (selected > 0) selected--;
             if (selected < scrollOffset) scrollOffset = selected;
         } else if (ch == 'j' || ch == 'J') {
-            if (selected < (int)banks.size() - 1) selected++;
+            if (selected < viewSize - 1) selected++;
             if (selected >= scrollOffset + pageSize)
                 scrollOffset = selected - pageSize + 1;
         }
@@ -1674,6 +1763,7 @@ static void printUsage(const char *prog) {
     printf("  --export-srt <path>   Export subtitles to SRT file\n");
     printf("  --no-play             Don't play audio (just export)\n");
     printf("  --no-sdl              Force terminal rendering (no SDL2 window)\n");
+    printf("  --search <text>       Search conversations by caption text or character\n");
     printf("  --disc-file <path>    File to extract from disc image (default: MGS/VOX.DAT)\n");
     printf("  --info                Show file info only\n");
     printf("\nDisc images (.bin/.cue/.iso) are supported directly.\n");
@@ -1696,6 +1786,7 @@ int main(int argc, char *argv[]) {
     std::string exportWavPath, exportSrtPath;
     std::string facesDir;
     std::string discFile = "MGS/VOX.DAT";
+    std::string searchQuery;
     bool useLang1 = false, useLang2 = false;
     bool noPlay = false, infoOnly = false;
     bool listBanks = false;
@@ -1709,6 +1800,7 @@ int main(int argc, char *argv[]) {
         else if (arg == "--export-srt" && i + 1 < argc) exportSrtPath = argv[++i];
         else if (arg == "--faces" && i + 1 < argc) facesDir = argv[++i];
         else if (arg == "--disc-file" && i + 1 < argc) discFile = argv[++i];
+        else if (arg == "--search" && i + 1 < argc) searchQuery = argv[++i];
         else if (arg == "--no-play") noPlay = true;
         else if (arg == "--no-sdl") g_noSDL = true;
         else if (arg == "--info") infoOnly = true;
@@ -1860,6 +1952,31 @@ int main(int argc, char *argv[]) {
                 printf("%-6zu  %-6d  %-4d  %-40s  %d\n",
                        i, b.sampleRate, b.channels, charaStr.c_str(),
                        b.numCaptionsLang1 + b.numCaptionsLang2);
+            }
+            return 0;
+        }
+
+        // --search mode
+        if (!searchQuery.empty() && bankNum < 0) {
+            auto results = searchBanks(banks, searchQuery);
+            printf("Search: \"%s\" - %zu matches\n\n", searchQuery.c_str(), results.size());
+            printf("%-6s  %-22s  %s\n", "Bank", "Characters", "Caption");
+            int termW2 = getTermWidth();
+            int prevW = std::max(0, termW2 - 34);
+            for (int bi : results) {
+                auto &b = banks[bi];
+                std::string charaStr;
+                for (size_t c = 0; c < b.charas.size(); c++) {
+                    if (c > 0) charaStr += ", ";
+                    charaStr += b.charas[c];
+                }
+                if ((int)charaStr.length() > 20) charaStr = charaStr.substr(0, 20) + "..";
+                if (charaStr.empty()) charaStr = "-";
+                std::string preview = b.firstCaption;
+                for (auto &c2 : preview) if (c2 == '\n') c2 = ' ';
+                if ((int)preview.length() > prevW - 1)
+                    preview = preview.substr(0, prevW - 4) + "...";
+                printf("%-6d  %-22s  %s\n", bi, charaStr.c_str(), preview.c_str());
             }
             return 0;
         }
