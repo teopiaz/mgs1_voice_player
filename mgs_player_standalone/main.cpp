@@ -32,13 +32,7 @@
 #include <atomic>
 #include <csignal>
 #include <map>
-#include <termios.h>
 #include <unistd.h>
-#include <sys/ioctl.h>
-
-// ── SDL2 globals ──
-
-static bool g_noSDL = false; // --no-sdl flag
 
 // ── Face image data ──
 
@@ -96,168 +90,43 @@ static std::string findFacesDir(const std::string &inputPath) {
     return "";
 }
 
-// ── Terminal face renderer ──
+// ── SDL2 globals ──
 
-static int getTermWidth() {
-    struct winsize w;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0)
-        return w.ws_col;
-    return 80;
+static SDL_Window   *g_window   = nullptr;
+static SDL_Renderer *g_renderer = nullptr;
+static std::map<std::string, SDL_Texture*> g_faceTextures;
+
+static void initSDL() {
+    SDL_Init(SDL_INIT_VIDEO);
+    g_window = SDL_CreateWindow("MGS1 Voice Player",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        768, 576, SDL_WINDOW_SHOWN);
+    g_renderer = SDL_CreateRenderer(g_window, -1,
+        SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
 }
 
-// Render faces side-by-side into terminal using half-block characters.
-// Returns a string buffer with ANSI escape codes, plus the number of lines used.
-static std::string renderFaces(const std::vector<std::string> &charas,
-                               int activeIndex,
-                               int scanlineY,
-                               int &outLines) {
-    if (charas.empty() || g_faces.empty()) {
-        outLines = 0;
-        return "";
-    }
-
-    std::vector<const FaceImage*> faceImgs;
-    std::vector<std::string> faceNames;
-    for (auto &name : charas) {
-        auto it = g_faces.find(name);
-        if (it != g_faces.end()) {
-            faceImgs.push_back(&it->second);
-            faceNames.push_back(name);
-        }
-    }
-    if (faceImgs.empty()) { outLines = 0; return ""; }
-
-    int termW = getTermWidth();
-    int numFaces = faceImgs.size();
-    int srcW = faceImgs[0]->width;   // 52
-    int srcH = faceImgs[0]->height;  // 89
-
-    int gap = 2;
-    int availW = termW - (numFaces - 1) * gap;
-    int faceW = std::min(srcW, availW / numFaces);
-    int faceH = (int)((double)faceW / srcW * srcH);
-    if (faceH % 2 != 0) faceH++;
-    int charRows = faceH / 2;
-
-    if (charRows > 30) {
-        charRows = 30;
-        faceH = charRows * 2;
-        faceW = (int)((double)faceH / srcH * srcW);
-    }
-
-    int totalW = numFaces * faceW + (numFaces - 1) * gap;
-    int leftPad = std::max(0, (termW - totalW) / 2);
-
-    std::string buf;
-    buf.reserve(charRows * totalW * 40);
-
-    for (int row = 0; row < charRows; row++) {
-        for (int p = 0; p < leftPad; p++) buf += ' ';
-
-        for (int fi = 0; fi < numFaces; fi++) {
-            if (fi > 0) {
-                buf += "\033[0m";
-                for (int g = 0; g < gap; g++) buf += ' ';
-            }
-
-            auto *face = faceImgs[fi];
-            bool isActive = (fi + 1 == activeIndex);
-            int topPixelRow = row * 2;
-            int botPixelRow = row * 2 + 1;
-
-            for (int col = 0; col < faceW; col++) {
-                int sx = col * srcW / faceW;
-                int syTop = topPixelRow * srcH / faceH;
-                int syBot = botPixelRow * srcH / faceH;
-                sx = std::min(sx, srcW - 1);
-                syTop = std::min(syTop, srcH - 1);
-                syBot = std::min(syBot, srcH - 1);
-
-                auto getPixel = [&](int px, int py) -> std::tuple<int,int,int> {
-                    int idx = (py * srcW + px) * 3;
-                    return {face->pixels[idx], face->pixels[idx+1], face->pixels[idx+2]};
-                };
-
-                auto [rT, gT, bT] = getPixel(sx, syTop);
-                auto [rB, gB, bB] = getPixel(sx, syBot);
-
-                if (isActive) {
-                    int lT = (rT * 30 + gT * 59 + bT * 11) / 100;
-                    int lB = (rB * 30 + gB * 59 + bB * 11) / 100;
-
-                    // Scanline effect: 3 bands with gradient falloff
-                    // Each band has a bright leading edge that fades
-                    // Stagger per-face so adjacent faces don't align
-                    int bandH = std::max(2, faceH / 8);
-                    int stagger = (fi % 2) * (faceH / 3);
-                    auto scanIntensity = [&](int py) -> double {
-                        for (int b = 0; b < 3; b++) {
-                            int bandY = (scanlineY + stagger + b * faceH / 3) % faceH;
-                            int dist = py - bandY;
-                            if (dist < 0) dist += faceH; // wrap
-                            if (dist < bandH) {
-                                // Gradient: bright at leading edge, fades out
-                                return 0.35 * (1.0 - (double)dist / bandH);
-                            }
-                        }
-                        return 0.0;
-                    };
-                    double sT = scanIntensity(topPixelRow);
-                    double sB = scanIntensity(botPixelRow);
-
-                    // CRT-style horizontal line dimming (every other row slightly darker)
-                    double crtT = (topPixelRow % 2 == 0) ? 1.0 : 0.92;
-                    double crtB = (botPixelRow % 2 == 0) ? 1.0 : 0.92;
-
-                    // Active: green codec tint (#adffd6) + scanline glow
-                    rT = std::min(255, (int)(lT * 0.68 * crtT + sT * 80));
-                    gT = std::min(255, (int)(lT * 1.0  * crtT + sT * 110));
-                    bT = std::min(255, (int)(lT * 0.84 * crtT + sT * 55));
-                    rB = std::min(255, (int)(lB * 0.68 * crtB + sB * 80));
-                    gB = std::min(255, (int)(lB * 1.0  * crtB + sB * 110));
-                    bB = std::min(255, (int)(lB * 0.84 * crtB + sB * 55));
-                } else {
-                    // Inactive: dim gray with subtle CRT lines
-                    int lT = (rT * 30 + gT * 59 + bT * 11) / 100;
-                    int lB = (rB * 30 + gB * 59 + bB * 11) / 100;
-                    double crtT = (topPixelRow % 2 == 0) ? 0.5 : 0.44;
-                    double crtB = (botPixelRow % 2 == 0) ? 0.5 : 0.44;
-                    rT = gT = bT = (int)(lT * crtT);
-                    rB = gB = bB = (int)(lB * crtB);
-                }
-
-                char esc[64];
-                snprintf(esc, sizeof(esc),
-                    "\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dm\xe2\x96\x80",
-                    rT, gT, bT, rB, gB, bB);
-                buf += esc;
+static void initFaceTextures() {
+    for (auto &[name, img] : g_faces) {
+        SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+            (void*)img.pixels.data(), img.width, img.height,
+            24, img.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+        if (surf) {
+            SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+            SDL_FreeSurface(surf);
+            if (tex) {
+                SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+                g_faceTextures[name] = tex;
             }
         }
-        buf += "\033[0m\n";
     }
+}
 
-    // Character names
-    for (int p = 0; p < leftPad; p++) buf += ' ';
-    for (int fi = 0; fi < numFaces; fi++) {
-        if (fi > 0) {
-            for (int g = 0; g < gap; g++) buf += ' ';
-        }
-        bool isActive = (fi + 1 == activeIndex);
-        std::string label = faceNames[fi];
-        int pad = (faceW - (int)label.length()) / 2;
-        if (pad < 0) pad = 0;
-
-        buf += isActive ? "\033[1;32m" : "\033[90m";
-        for (int p = 0; p < pad; p++) buf += ' ';
-        buf += label;
-        int remaining = faceW - pad - (int)label.length();
-        for (int p = 0; p < remaining; p++) buf += ' ';
-        buf += "\033[0m";
-    }
-    buf += "\n";
-
-    outLines = charRows + 1;
-    return buf;
+static void cleanupSDL() {
+    for (auto &[name, tex] : g_faceTextures) SDL_DestroyTexture(tex);
+    g_faceTextures.clear();
+    if (g_renderer) SDL_DestroyRenderer(g_renderer);
+    if (g_window) SDL_DestroyWindow(g_window);
+    SDL_Quit();
 }
 
 // ── Byte access helpers ──
@@ -1203,7 +1072,7 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
     SDL_RenderPresent(renderer);
 }
 
-// ── Terminal playback ──
+// ── Playback ──
 
 static std::atomic<bool> g_running{true};
 static std::atomic<bool> g_stopPlayback{false};
@@ -1258,95 +1127,21 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames);
     int totalMs = (int)((double)totalFrames / decoder.outputSampleRate * 1000);
 
-    // ── SDL2 path ──
-    bool useSDL = !g_noSDL && !g_faces.empty() && vox.charas.size() > 1;
-    SDL_Window *sdlWin = nullptr;
-    SDL_Renderer *sdlRen = nullptr;
-    std::map<std::string, SDL_Texture*> faceTextures;
-
-    if (useSDL) {
-        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-            fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
-            useSDL = false;
-        }
-    }
-
-    if (useSDL) {
-        // Window size: 4:3 aspect ratio like the original
-        int numFaces = 0;
-        for (auto &n : vox.charas) if (g_faces.count(n)) numFaces++;
-        int winW = 768;
-        int winH = 576;
-        (void)numFaces;
-
-        sdlWin = SDL_CreateWindow("MGS1 Codec",
-            SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-            winW, winH, SDL_WINDOW_SHOWN);
-        if (!sdlWin) { fprintf(stderr, "SDL window failed: %s\n", SDL_GetError()); useSDL = false; }
-    }
-
-    if (useSDL) {
-        sdlRen = SDL_CreateRenderer(sdlWin, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-        if (!sdlRen) { SDL_DestroyWindow(sdlWin); useSDL = false; }
-    }
-
-    if (useSDL) {
-        // Create textures from loaded face pixel data
-        for (auto &[name, img] : g_faces) {
-            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
-                (void*)img.pixels.data(), img.width, img.height,
-                24, img.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
-            if (surf) {
-                SDL_Texture *tex = SDL_CreateTextureFromSurface(sdlRen, surf);
-                SDL_FreeSurface(surf);
-                if (tex) {
-                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
-                    faceTextures[name] = tex;
-                }
-            }
-        }
-    }
-
-    // ── Terminal fallback setup ──
-    struct termios oldt = {}, newt;
-    bool hasFaces = vox.charas.size() > 1 && !g_faces.empty();
-    int faceLines = 0;
     int scanlineY = 0;
-
-    if (!useSDL) {
-        tcgetattr(STDIN_FILENO, &oldt);
-        newt = oldt;
-        newt.c_lflag &= ~(ICANON | ECHO);
-        newt.c_cc[VMIN] = 0;
-        newt.c_cc[VTIME] = 0;
-        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-        printf("\033[?25l");
-    }
-
     g_stopPlayback = false;
-    std::string lastCaption;
-    int lastActiveTrack = -1;
 
     while (g_running && !g_stopPlayback) {
-        // ── Input ──
-        if (useSDL) {
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_QUIT) g_stopPlayback = true;
-                if (ev.type == SDL_KEYDOWN) {
-                    if (ev.key.keysym.sym == SDLK_q || ev.key.keysym.sym == SDLK_ESCAPE)
-                        g_stopPlayback = true;
-                }
-            }
-            if (g_stopPlayback) break;
-        } else {
-            char ch;
-            if (read(STDIN_FILENO, &ch, 1) == 1) {
-                if (ch == 'q' || ch == 'Q' || ch == 27) break;
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) g_stopPlayback = true;
+            if (ev.type == SDL_KEYDOWN) {
+                if (ev.key.keysym.sym == SDLK_q || ev.key.keysym.sym == SDLK_ESCAPE)
+                    g_stopPlayback = true;
             }
         }
+        if (g_stopPlayback) break;
 
-        // ── Playback position ──
+        // Playback position
         ma_uint64 cursor;
         ma_decoder_get_cursor_in_pcm_frames(&decoder, &cursor);
         int posMs = (int)((double)cursor / decoder.outputSampleRate * 1000);
@@ -1368,63 +1163,11 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
             }
         }
 
-        // ── Render ──
-        if (useSDL) {
-            sdlRenderCodecFrame(sdlRen, sdlWin, vox, faceTextures,
-                                activeTrack, posMs, totalMs, caption, scanlineY);
-            scanlineY += 2;
-        } else {
-            bool needRedraw = hasFaces;
-            bool captionChanged = (caption != lastCaption || activeTrack != lastActiveTrack);
-            if (needRedraw || captionChanged) {
-                if (faceLines > 0 || !lastCaption.empty()) {
-                    printf("\033[%dA", faceLines + 3);
-                }
-                if (hasFaces) {
-                    int lines = 0;
-                    std::string faceStr = renderFaces(vox.charas, activeTrack, scanlineY, lines);
-                    faceLines = lines;
-                    printf("%s", faceStr.c_str());
-                    scanlineY += 2;
-                }
-                int barW = std::min(40, getTermWidth() - 20);
-                int filled = totalMs > 0 ? (int)((double)posMs / totalMs * barW) : 0;
-                printf("\n  \033[32m%d:%02d\033[0m ", posMs / 60000, (posMs % 60000) / 1000);
-                printf("\033[90m[");
-                for (int i = 0; i < barW; i++)
-                    printf(i < filled ? "\033[32m━" : "\033[90m─");
-                printf("\033[90m]\033[0m ");
-                printf("\033[90m%d:%02d\033[0m\n", totalMs / 60000, (totalMs % 60000) / 1000);
-                printf("\033[K");
-                if (!caption.empty()) {
-                    std::string speaker;
-                    int idx = activeTrack - 1;
-                    if (idx >= 0 && idx < (int)vox.charas.size())
-                        speaker = vox.charas[idx];
-                    if (!speaker.empty())
-                        printf("  \033[1;32m[%s]\033[0m %s", speaker.c_str(), caption.c_str());
-                    else
-                        printf("  %s", caption.c_str());
-                }
-                printf("\n");
-                fflush(stdout);
-                lastCaption = caption;
-                lastActiveTrack = activeTrack;
-            }
-        }
+        sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
+                            activeTrack, posMs, totalMs, caption, scanlineY);
+        scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
-    }
-
-    // Cleanup
-    if (useSDL) {
-        for (auto &[name, tex] : faceTextures) SDL_DestroyTexture(tex);
-        SDL_DestroyRenderer(sdlRen);
-        SDL_DestroyWindow(sdlWin);
-        SDL_Quit();
-    } else {
-        printf("\033[?25h\033[0m\n");
-        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
     }
 
     ma_device_uninit(&device);
@@ -1432,11 +1175,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
     return true;
 }
 
-// ── Interactive archive browser ──
-
-static void clearScreen() {
-    printf("\033[2J\033[H");
-}
+// ── Search ──
 
 // Search banks by query (case-insensitive substring match on charas + captions)
 static std::vector<int> searchBanks(const std::vector<BankEntry> &banks, const std::string &query) {
@@ -1465,23 +1204,16 @@ static std::vector<int> searchBanks(const std::vector<BankEntry> &banks, const s
     return results;
 }
 
-static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &fileData,
-                           const std::vector<BankEntry> &banks, bool useLang1, bool useLang2) {
+// ── SDL archive browser ──
+
+static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fileData,
+                       const std::vector<BankEntry> &banks, bool useLang1, bool useLang2) {
     int selected = 0;
     int scrollOffset = 0;
-    const int pageSize = 20;
+    const int pageSize = 18;
     std::string searchQuery;
     std::vector<int> filteredIndices; // empty = show all
-    int termW = getTermWidth();
-
-    // Set terminal to raw mode
-    struct termios oldt, newt;
-    tcgetattr(STDIN_FILENO, &oldt);
-    newt = oldt;
-    newt.c_lflag &= ~(ICANON | ECHO);
-    newt.c_cc[VMIN] = 1;
-    newt.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    bool searching = false;
 
     auto getViewSize = [&]() -> int {
         return filteredIndices.empty() ? (int)banks.size() : (int)filteredIndices.size();
@@ -1490,181 +1222,235 @@ static void archiveBrowser(const std::string &path, const std::vector<uint8_t> &
         return filteredIndices.empty() ? viewIdx : filteredIndices[viewIdx];
     };
 
+    SDL_StartTextInput();
+
     while (g_running) {
-        clearScreen();
         int viewSize = getViewSize();
-        if (searchQuery.empty()) {
-            printf("MGS1 Voice Player - %s (%zu conversations)\n", path.c_str(), banks.size());
-        } else {
-            printf("MGS1 Voice Player - Search: \033[1;32m%s\033[0m (%d matches)\n",
-                   searchQuery.c_str(), viewSize);
+
+        // ── Event handling ──
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                g_running = false;
+                break;
+            }
+            if (searching) {
+                if (ev.type == SDL_KEYDOWN) {
+                    if (ev.key.keysym.sym == SDLK_ESCAPE) {
+                        searching = false;
+                        searchQuery.clear();
+                        filteredIndices.clear();
+                        selected = 0;
+                        scrollOffset = 0;
+                    } else if (ev.key.keysym.sym == SDLK_RETURN) {
+                        searching = false;
+                        if (!searchQuery.empty()) {
+                            filteredIndices = searchBanks(banks, searchQuery);
+                            selected = 0;
+                            scrollOffset = 0;
+                        }
+                    } else if (ev.key.keysym.sym == SDLK_BACKSPACE) {
+                        if (!searchQuery.empty()) {
+                            searchQuery.pop_back();
+                            if (searchQuery.empty()) {
+                                filteredIndices.clear();
+                            } else {
+                                filteredIndices = searchBanks(banks, searchQuery);
+                            }
+                            selected = 0;
+                            scrollOffset = 0;
+                        }
+                    }
+                } else if (ev.type == SDL_TEXTINPUT) {
+                    searchQuery += ev.text.text;
+                    filteredIndices = searchBanks(banks, searchQuery);
+                    selected = 0;
+                    scrollOffset = 0;
+                }
+            } else {
+                if (ev.type == SDL_KEYDOWN) {
+                    auto sc = ev.key.keysym.scancode;
+                    auto sym = ev.key.keysym.sym;
+                    if (sym == SDLK_q) {
+                        g_running = false;
+                    } else if (sym == SDLK_SLASH) {
+                        searching = true;
+                        searchQuery.clear();
+                        filteredIndices.clear();
+                        selected = 0;
+                        scrollOffset = 0;
+                    } else if (sym == SDLK_ESCAPE) {
+                        if (!searchQuery.empty()) {
+                            searchQuery.clear();
+                            filteredIndices.clear();
+                            selected = 0;
+                            scrollOffset = 0;
+                        } else {
+                            g_running = false;
+                        }
+                    } else if (sc == SDL_SCANCODE_UP || sym == SDLK_k) {
+                        if (selected > 0) selected--;
+                        if (selected < scrollOffset) scrollOffset = selected;
+                    } else if (sc == SDL_SCANCODE_DOWN || sym == SDLK_j) {
+                        if (selected < viewSize - 1) selected++;
+                        if (selected >= scrollOffset + pageSize)
+                            scrollOffset = selected - pageSize + 1;
+                    } else if (sc == SDL_SCANCODE_PAGEUP) {
+                        selected = std::max(0, selected - pageSize);
+                        scrollOffset = std::max(0, scrollOffset - pageSize);
+                        if (selected < scrollOffset) scrollOffset = selected;
+                    } else if (sc == SDL_SCANCODE_PAGEDOWN) {
+                        selected = std::min(viewSize - 1, selected + pageSize);
+                        if (selected >= scrollOffset + pageSize)
+                            scrollOffset = selected - pageSize + 1;
+                    } else if (sym == SDLK_HOME) {
+                        selected = 0;
+                        scrollOffset = 0;
+                    } else if (sym == SDLK_END) {
+                        selected = std::max(0, viewSize - 1);
+                        scrollOffset = std::max(0, viewSize - pageSize);
+                    } else if (sym == SDLK_RETURN) {
+                        if (viewSize > 0) {
+                            int bi = getBankIndex(selected);
+                            auto &b = banks[bi];
+                            std::vector<uint8_t> bankData(fileData.begin() + b.offset,
+                                                          fileData.begin() + b.offset + b.size);
+                            VoxData vox;
+                            char bankName[32];
+                            snprintf(bankName, sizeof(bankName), "bank_%d.vox", bi);
+
+                            if (parseVoxBuffer(bankData, bankName, vox)) {
+                                playVox(vox, useLang1, useLang2);
+                                g_stopPlayback = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        if (!g_running) break;
 
-        // Column layout with caption preview
-        int previewW = std::max(0, termW - 44);
-        printf("──────────────────────────────────────────────────────────────────────\n");
-        printf("  %-6s  %-22s  %-*s\n", "Bank", "Characters", previewW, "Caption");
-        printf("──────────────────────────────────────────────────────────────────────\n");
+        // ── Render ──
+        int winW, winH;
+        SDL_GetWindowSize(g_window, &winW, &winH);
 
+        SDL_SetRenderDrawColor(g_renderer, 6, 12, 6, 255);
+        SDL_RenderClear(g_renderer);
+
+        int marginX = 24;
+        int marginY = 16;
+        int scale = 2;
+        int lineH = 8 * scale + 4; // 20px per line
+        int charW = 8 * scale;
+
+        // Title
+        SDL_Color greenBright = {80, 200, 120, 255};
+        SDL_Color greenDim    = {40, 100, 55, 255};
+        SDL_Color greenActive = {100, 240, 150, 255};
+        SDL_Color white       = {210, 230, 215, 255};
+        SDL_Color dimGray     = {80, 90, 80, 255};
+
+        char titleBuf[256];
+        if (searchQuery.empty()) {
+            snprintf(titleBuf, sizeof(titleBuf), "MGS1 Voice Player  --  %s (%zu conversations)",
+                     title.c_str(), banks.size());
+        } else {
+            snprintf(titleBuf, sizeof(titleBuf), "Search: %s (%d matches)",
+                     searchQuery.c_str(), viewSize);
+        }
+        sdlDrawText(g_renderer, marginX, marginY, titleBuf, greenBright, scale);
+
+        // Divider
+        int divY = marginY + lineH + 4;
+        SDL_SetRenderDrawColor(g_renderer, 25, 60, 35, 255);
+        SDL_Rect divider = {marginX, divY, winW - marginX * 2, 2};
+        SDL_RenderFillRect(g_renderer, &divider);
+
+        // Column headers
+        int headerY = divY + 8;
+        int colBank = marginX;
+        int colChara = marginX + 7 * charW;
+        int colCaption = marginX + 22 * charW;
+        sdlDrawText(g_renderer, colBank, headerY, "Bank", greenDim, scale);
+        sdlDrawText(g_renderer, colChara, headerY, "Characters", greenDim, scale);
+        sdlDrawText(g_renderer, colCaption, headerY, "Caption", greenDim, scale);
+
+        // List items
+        int listY = headerY + lineH + 4;
+        int maxCaptionChars = (winW - colCaption - marginX) / charW;
         int end = std::min(viewSize, scrollOffset + pageSize);
+
         for (int vi = scrollOffset; vi < end; vi++) {
             int bi = getBankIndex(vi);
             auto &b = banks[bi];
+            int y = listY + (vi - scrollOffset) * lineH;
+
+            // Selected highlight
+            if (vi == selected) {
+                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(g_renderer, 30, 100, 50, 80);
+                SDL_Rect hlRect = {marginX - 4, y - 2, winW - marginX * 2 + 8, lineH};
+                SDL_RenderFillRect(g_renderer, &hlRect);
+                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+            }
+
+            SDL_Color textCol = (vi == selected) ? greenActive : white;
+            SDL_Color dimCol = (vi == selected) ? greenBright : dimGray;
+
+            // Bank number
+            char numBuf[16];
+            snprintf(numBuf, sizeof(numBuf), "%d", bi);
+            sdlDrawText(g_renderer, colBank, y, numBuf, dimCol, scale);
+
+            // Characters
             std::string charaStr;
             for (size_t c = 0; c < b.charas.size(); c++) {
                 if (c > 0) charaStr += ", ";
                 charaStr += b.charas[c];
             }
-            if ((int)charaStr.length() > 20) charaStr = charaStr.substr(0, 20) + "..";
+            if ((int)charaStr.length() > 14) charaStr = charaStr.substr(0, 12) + "..";
             if (charaStr.empty()) charaStr = "-";
+            sdlDrawText(g_renderer, colChara, y, charaStr.c_str(), textCol, scale);
 
+            // Caption preview
             std::string preview = b.firstCaption;
-            // Strip newlines for display
             for (auto &c : preview) if (c == '\n') c = ' ';
-            if ((int)preview.length() > previewW - 1)
-                preview = preview.substr(0, previewW - 4) + "...";
-
-            if (vi == selected)
-                printf("\033[7m");
-
-            printf("  %-6d  %-22s  %-*s\n", bi, charaStr.c_str(), previewW, preview.c_str());
-
-            if (vi == selected)
-                printf("\033[0m");
+            if ((int)preview.length() > maxCaptionChars - 1)
+                preview = preview.substr(0, maxCaptionChars - 4) + "...";
+            sdlDrawText(g_renderer, colCaption, y, preview.c_str(), dimCol, scale);
         }
 
-        printf("──────────────────────────────────────────────────────────────────────\n");
-        printf(" [Up/Down] Navigate  [Enter] Play  [/] Search  [g] Go to #  [q] Quit\n");
-        if (viewSize > 0)
-            printf(" Showing %d-%d of %d%s\n", scrollOffset, end - 1, viewSize,
-                   searchQuery.empty() ? "" : "  [ESC] Clear search");
-        else
-            printf(" No results\n");
+        // Footer divider
+        int footerDivY = listY + pageSize * lineH + 4;
+        SDL_SetRenderDrawColor(g_renderer, 25, 60, 35, 255);
+        SDL_Rect footerDiv = {marginX, footerDivY, winW - marginX * 2, 2};
+        SDL_RenderFillRect(g_renderer, &footerDiv);
 
-        char ch;
-        if (read(STDIN_FILENO, &ch, 1) != 1) continue;
-
-        if (ch == 'q' || ch == 'Q') {
-            break;
-        } else if (ch == '/' || ch == 'f' || ch == 'F') {
-            // Search mode
-            printf("\n Search: ");
-            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-            char buf[128];
-            if (fgets(buf, sizeof(buf), stdin)) {
-                std::string q(buf);
-                while (!q.empty() && (q.back() == '\n' || q.back() == '\r')) q.pop_back();
-                if (!q.empty()) {
-                    searchQuery = q;
-                    filteredIndices = searchBanks(banks, q);
-                    selected = 0;
-                    scrollOffset = 0;
-                } else {
-                    searchQuery.clear();
-                    filteredIndices.clear();
-                    selected = 0;
-                    scrollOffset = 0;
-                }
+        // Footer
+        int footerY = footerDivY + 8;
+        if (searching) {
+            char searchBuf[256];
+            snprintf(searchBuf, sizeof(searchBuf), "Search: %s_", searchQuery.c_str());
+            sdlDrawText(g_renderer, marginX, footerY, searchBuf, greenActive, scale);
+            sdlDrawText(g_renderer, marginX, footerY + lineH,
+                        "Type to search   ENTER Confirm   ESC Cancel", dimGray, scale);
+        } else {
+            sdlDrawText(g_renderer, marginX, footerY,
+                        "UP/DOWN Navigate   ENTER Play   / Search   Q Quit", greenDim, scale);
+            if (viewSize > 0) {
+                char posBuf[64];
+                snprintf(posBuf, sizeof(posBuf), "Showing %d-%d of %d",
+                         scrollOffset + 1, end, viewSize);
+                int posW = sdlTextWidth(posBuf, scale);
+                sdlDrawText(g_renderer, winW - marginX - posW, footerY, posBuf, dimGray, scale);
             }
-            tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-        } else if (ch == '\n' || ch == '\r') {
-            if (viewSize == 0) continue;
-            int bi = getBankIndex(selected);
-            auto &b = banks[bi];
-            std::vector<uint8_t> bankData(fileData.begin() + b.offset,
-                                          fileData.begin() + b.offset + b.size);
-            VoxData vox;
-            char bankName[32];
-            snprintf(bankName, sizeof(bankName), "bank_%d.vox", bi);
-
-            clearScreen();
-            printf("Bank %d", bi);
-            if (!b.charas.empty()) {
-                printf(" - ");
-                for (size_t c = 0; c < b.charas.size(); c++) {
-                    if (c > 0) printf(", ");
-                    printf("%s", b.charas[c].c_str());
-                }
-            }
-            printf("\n");
-
-            if (parseVoxBuffer(bankData, bankName, vox)) {
-                newt.c_cc[VMIN] = 0;
-                newt.c_cc[VTIME] = 0;
-                tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-                playVox(vox, useLang1, useLang2);
-                newt.c_cc[VMIN] = 1;
-                newt.c_cc[VTIME] = 0;
-                tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-            } else {
-                printf("  Failed to parse bank %d\n", bi);
-                printf("  Press any key...\n");
-                read(STDIN_FILENO, &ch, 1);
-            }
-        } else if (ch == 'g' || ch == 'G') {
-            printf("\n Go to bank #: ");
-            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-            char buf[16];
-            if (fgets(buf, sizeof(buf), stdin)) {
-                int n = atoi(buf);
-                if (n >= 0 && n < (int)banks.size()) {
-                    searchQuery.clear();
-                    filteredIndices.clear();
-                    selected = n;
-                    scrollOffset = std::max(0, selected - pageSize / 2);
-                }
-            }
-            tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-        } else if (ch == 27) {
-            char seq[2];
-            if (read(STDIN_FILENO, &seq[0], 1) != 1) {
-                // Plain ESC: clear search
-                if (!searchQuery.empty()) {
-                    searchQuery.clear();
-                    filteredIndices.clear();
-                    selected = 0;
-                    scrollOffset = 0;
-                }
-                continue;
-            }
-            if (read(STDIN_FILENO, &seq[1], 1) != 1) continue;
-            if (seq[0] == '[') {
-                switch (seq[1]) {
-                case 'A': // Up
-                    if (selected > 0) selected--;
-                    if (selected < scrollOffset) scrollOffset = selected;
-                    break;
-                case 'B': // Down
-                    if (selected < viewSize - 1) selected++;
-                    if (selected >= scrollOffset + pageSize)
-                        scrollOffset = selected - pageSize + 1;
-                    break;
-                case '5': // Page Up
-                    read(STDIN_FILENO, &ch, 1);
-                    selected = std::max(0, selected - pageSize);
-                    scrollOffset = std::max(0, scrollOffset - pageSize);
-                    if (selected < scrollOffset) scrollOffset = selected;
-                    break;
-                case '6': // Page Down
-                    read(STDIN_FILENO, &ch, 1);
-                    selected = std::min(viewSize - 1, selected + pageSize);
-                    if (selected >= scrollOffset + pageSize)
-                        scrollOffset = selected - pageSize + 1;
-                    break;
-                }
-            }
-        } else if (ch == 'k' || ch == 'K') {
-            if (selected > 0) selected--;
-            if (selected < scrollOffset) scrollOffset = selected;
-        } else if (ch == 'j' || ch == 'J') {
-            if (selected < viewSize - 1) selected++;
-            if (selected >= scrollOffset + pageSize)
-                scrollOffset = selected - pageSize + 1;
         }
+
+        SDL_RenderPresent(g_renderer);
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
     }
 
-    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-    clearScreen();
+    SDL_StopTextInput();
 }
 
 // ── PS1 Disc Image Reader (ISO9660) ──
@@ -1824,7 +1610,6 @@ static void printUsage(const char *prog) {
     printf("  --export-wav <path>   Export audio to WAV file\n");
     printf("  --export-srt <path>   Export subtitles to SRT file\n");
     printf("  --no-play             Don't play audio (just export)\n");
-    printf("  --no-sdl              Force terminal rendering (no SDL2 window)\n");
     printf("  --search <text>       Search conversations by caption text or character\n");
     printf("  --disc-file <path>    File to extract from disc image (default: MGS/VOX.DAT)\n");
     printf("  --info                Show file info only\n");
@@ -1864,7 +1649,6 @@ int main(int argc, char *argv[]) {
         else if (arg == "--disc-file" && i + 1 < argc) discFile = argv[++i];
         else if (arg == "--search" && i + 1 < argc) searchQuery = argv[++i];
         else if (arg == "--no-play") noPlay = true;
-        else if (arg == "--no-sdl") g_noSDL = true;
         else if (arg == "--info") infoOnly = true;
         else if (arg == "--list") listBanks = true;
         else if (arg == "--bank" && i + 1 < argc) bankNum = atoi(argv[++i]);
@@ -1970,11 +1754,19 @@ int main(int argc, char *argv[]) {
             if (!parseVoxBuffer(bankData, bankName, vox)) return 1;
             printf("Bank %d: %dHz / %s\n", bankNum, vox.sampleRate,
                    vox.channels < 2 ? "Mono" : "Stereo");
-            if (!noPlay && !infoOnly) { clearScreen(); playVox(vox, useLang1, useLang2); }
+            if (!noPlay && !infoOnly) {
+                initSDL();
+                initFaceTextures();
+                playVox(vox, useLang1, useLang2);
+                cleanupSDL();
+            }
             return 0;
         }
 
-        archiveBrowser(archiveName, fileData, banks, useLang1, useLang2);
+        initSDL();
+        initFaceTextures();
+        sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
+        cleanupSDL();
         return 0;
     }
 
@@ -2018,13 +1810,12 @@ int main(int argc, char *argv[]) {
             return 0;
         }
 
-        // --search mode
+        // --search mode (CLI output only)
         if (!searchQuery.empty() && bankNum < 0) {
             auto results = searchBanks(banks, searchQuery);
             printf("Search: \"%s\" - %zu matches\n\n", searchQuery.c_str(), results.size());
             printf("%-6s  %-22s  %s\n", "Bank", "Characters", "Caption");
-            int termW2 = getTermWidth();
-            int prevW = std::max(0, termW2 - 34);
+            int prevW = 60;
             for (int bi : results) {
                 auto &b = banks[bi];
                 std::string charaStr;
@@ -2079,14 +1870,22 @@ int main(int argc, char *argv[]) {
                     printf("Exported SRT: %s\n", exportSrtPath.c_str());
             }
             if (!noPlay && !infoOnly) {
-                clearScreen();
+                initSDL();
+                initFaceTextures();
                 playVox(vox, useLang1, useLang2);
+                cleanupSDL();
             }
             return 0;
         }
 
         // Interactive browser (default for archives)
-        archiveBrowser(inputPath, fileData, banks, useLang1, useLang2);
+        initSDL();
+        initFaceTextures();
+        std::string archiveName = inputPath;
+        auto slash = archiveName.find_last_of("/\\");
+        if (slash != std::string::npos) archiveName = archiveName.substr(slash + 1);
+        sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
+        cleanupSDL();
         return 0;
     }
 
@@ -2121,7 +1920,9 @@ int main(int argc, char *argv[]) {
 
     if (infoOnly || noPlay) return 0;
 
-    clearScreen();
+    initSDL();
+    initFaceTextures();
     playVox(vox, useLang1, useLang2);
+    cleanupSDL();
     return 0;
 }
