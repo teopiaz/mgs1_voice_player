@@ -44,6 +44,267 @@ struct FaceImage {
 static std::map<std::string, FaceImage> g_faces;
 static std::string g_facesDir;
 
+// ── FACE.DAT structures ──
+
+struct FaceSprite {
+    int x, y, width, height;
+    std::vector<uint8_t> pixels; // RGB
+};
+
+struct GameFace {
+    uint16_t code;        // face hash from FACE.DAT
+    FaceImage base;       // 52x89 base face
+    FaceSprite mouth0;    // closed mouth sprite
+    FaceSprite mouth1;    // open mouth sprite
+    FaceSprite eyes0;     // open eyes
+    FaceSprite eyes1;     // blink eyes
+    std::string mappedName; // character name (from mapping file)
+};
+
+static std::vector<GameFace> g_gameFaces;
+static std::map<uint16_t, std::string> g_faceMapping; // code -> character name
+static std::string g_faceDatPath;
+
+// Mouth overlay textures (keyed by character name)
+static std::map<std::string, SDL_Texture*> g_mouthOpenTextures;
+static std::map<std::string, SDL_Texture*> g_mouthClosedTextures;
+struct MouthOverlayInfo { int x, y, width, height; };
+static std::map<std::string, MouthOverlayInfo> g_mouthOverlayInfo;
+
+static void decodeFacePalette(const uint8_t *data, uint8_t rgb[256][3]) {
+    for (int i = 0; i < 256; i++) {
+        uint16_t c = data[i*2] | (data[i*2+1] << 8);
+        rgb[i][0] = (uint8_t)(( c        & 0x1F) * 8);
+        rgb[i][1] = (uint8_t)(((c >>  5)  & 0x1F) * 8);
+        rgb[i][2] = (uint8_t)(((c >> 10)  & 0x1F) * 8);
+    }
+}
+
+static FaceSprite decodeFaceSprite(const uint8_t *data, const uint8_t pal[256][3]) {
+    FaceSprite sp;
+    sp.x = data[0];
+    sp.y = data[1];
+    sp.width = data[2];
+    sp.height = data[3];
+    int npx = sp.width * sp.height;
+    sp.pixels.resize(npx * 3);
+    for (int i = 0; i < npx; i++) {
+        uint8_t idx = data[4 + i];
+        sp.pixels[i*3+0] = pal[idx][0];
+        sp.pixels[i*3+1] = pal[idx][1];
+        sp.pixels[i*3+2] = pal[idx][2];
+    }
+    return sp;
+}
+
+static FaceImage spriteToFaceImage(const FaceSprite &sp) {
+    FaceImage img;
+    img.width = sp.width;
+    img.height = sp.height;
+    img.pixels = sp.pixels;
+    return img;
+}
+
+static void parseFaceDat(const std::vector<uint8_t> &data) {
+    g_gameFaces.clear();
+    size_t pos = 0;
+    size_t fileSize = data.size();
+    std::map<uint16_t, bool> seen;
+
+    while (pos + 4 <= fileSize) {
+        size_t groupStart = pos;
+        uint32_t faceCount = *(const uint32_t*)&data[pos];
+        if (faceCount == 0 || faceCount > 200 || pos + 4 + faceCount * 12 > fileSize) break;
+
+        // Read face headers
+        struct FH { uint16_t animType; uint16_t code; uint32_t size; uint32_t animOff; };
+        std::vector<FH> headers(faceCount);
+        for (uint32_t i = 0; i < faceCount; i++) {
+            size_t off = pos + 4 + i * 12;
+            headers[i].animType = *(const uint16_t*)&data[off];
+            headers[i].code     = *(const uint16_t*)&data[off+2];
+            headers[i].size     = *(const uint32_t*)&data[off+4];
+            headers[i].animOff  = *(const uint32_t*)&data[off+8];
+        }
+
+        size_t animBase = groupStart + 4; // base for anim_offset
+
+        for (uint32_t i = 0; i < faceCount; i++) {
+            auto &fh = headers[i];
+            if (fh.animType != 0) continue; // skip full-anim faces
+            if (seen.count(fh.code)) continue;
+
+            size_t dataStart = animBase + fh.animOff;
+            if (dataStart + 32 > fileSize) continue;
+
+            // Read 8 uint32 pointers
+            uint32_t ptrs[8];
+            for (int p = 0; p < 8; p++)
+                ptrs[p] = *(const uint32_t*)&data[dataStart + p*4];
+
+            // Check if simple face: ptr[0] == 32 means palette is right after the 8 pointers
+            if (ptrs[0] != 32) continue;
+
+            size_t palOff = dataStart + ptrs[0];
+            if (palOff + 512 > fileSize) continue;
+
+            uint8_t pal[256][3];
+            decodeFacePalette(&data[palOff], pal);
+
+            // Decode base face (ptr[1])
+            size_t baseOff = dataStart + ptrs[1];
+            if (baseOff + 4 > fileSize) continue;
+            int bw = data[baseOff+2], bh = data[baseOff+3];
+            if (bw != 52 || bh != 89) continue; // must be standard face size
+            if (baseOff + 4 + bw*bh > fileSize) continue;
+
+            GameFace gf;
+            gf.code = fh.code;
+            FaceSprite baseSp = decodeFaceSprite(&data[baseOff], pal);
+            gf.base = spriteToFaceImage(baseSp);
+
+            // Decode eyes0 (ptr[2]) - open
+            if (ptrs[2] != 0) {
+                size_t off = dataStart + ptrs[2];
+                if (off + 4 <= fileSize) {
+                    int sw = data[off+2], sh = data[off+3];
+                    if (off + 4 + sw*sh <= fileSize)
+                        gf.eyes0 = decodeFaceSprite(&data[off], pal);
+                }
+            }
+            // Decode eyes1 (ptr[3]) - blink
+            if (ptrs[3] != 0) {
+                size_t off = dataStart + ptrs[3];
+                if (off + 4 <= fileSize) {
+                    int sw = data[off+2], sh = data[off+3];
+                    if (off + 4 + sw*sh <= fileSize)
+                        gf.eyes1 = decodeFaceSprite(&data[off], pal);
+                }
+            }
+            // Decode mouth0 (ptr[5]) - closed
+            if (ptrs[5] != 0) {
+                size_t off = dataStart + ptrs[5];
+                if (off + 4 <= fileSize) {
+                    int sw = data[off+2], sh = data[off+3];
+                    if (off + 4 + sw*sh <= fileSize)
+                        gf.mouth0 = decodeFaceSprite(&data[off], pal);
+                }
+            }
+            // Decode mouth1 (ptr[6]) - open
+            if (ptrs[6] != 0) {
+                size_t off = dataStart + ptrs[6];
+                if (off + 4 <= fileSize) {
+                    int sw = data[off+2], sh = data[off+3];
+                    if (off + 4 + sw*sh <= fileSize)
+                        gf.mouth1 = decodeFaceSprite(&data[off], pal);
+                }
+            }
+
+            seen[fh.code] = true;
+            g_gameFaces.push_back(std::move(gf));
+        }
+
+        // Advance to next group: end = groupStart + 4 + last.animOff + last.size, aligned to 2048
+        auto &last = headers[faceCount - 1];
+        size_t groupEnd = animBase + last.animOff + last.size;
+        if (groupEnd % 2048 != 0)
+            groupEnd += 2048 - (groupEnd % 2048);
+        if (groupEnd <= pos) break; // no progress
+        pos = groupEnd;
+    }
+
+    fprintf(stderr, "FACE.DAT: extracted %zu faces\n", g_gameFaces.size());
+}
+
+static bool parseFaceDatFile(const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+    f.close();
+    if (data.size() < 16) return false;
+    parseFaceDat(data);
+    return !g_gameFaces.empty();
+}
+
+// ── Face mapping file ──
+
+static void loadFaceMapping(const std::string &path) {
+    g_faceMapping.clear();
+    std::ifstream f(path);
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string hexStr = line.substr(0, eq);
+        std::string name = line.substr(eq + 1);
+        // Trim whitespace
+        while (!name.empty() && (name.back() == '\r' || name.back() == '\n' || name.back() == ' '))
+            name.pop_back();
+        uint16_t code = (uint16_t)strtoul(hexStr.c_str(), nullptr, 16);
+        if (code != 0 && !name.empty())
+            g_faceMapping[code] = name;
+    }
+    fprintf(stderr, "Loaded %zu face mappings from %s\n", g_faceMapping.size(), path.c_str());
+}
+
+static void saveFaceMapping(const std::string &path) {
+    std::ofstream f(path);
+    if (!f) {
+        fprintf(stderr, "Failed to save face mapping to %s\n", path.c_str());
+        return;
+    }
+    for (auto &[code, name] : g_faceMapping) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "0x%04x", code);
+        f << buf << "=" << name << "\n";
+    }
+    fprintf(stderr, "Saved %zu face mappings to %s\n", g_faceMapping.size(), path.c_str());
+}
+
+static std::string findFaceMappingFile(const std::string &inputPath) {
+    auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
+    std::vector<std::string> candidates = {
+        "face_mapping.txt",
+        "faces/face_mapping.txt",
+        dir + "/face_mapping.txt",
+        dir + "/faces/face_mapping.txt",
+    };
+    for (auto &c : candidates) {
+        if (access(c.c_str(), R_OK) == 0) return c;
+    }
+    return "";
+}
+
+static std::string findFaceDat(const std::string &inputPath) {
+    auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
+    std::vector<std::string> candidates = {
+        dir + "/FACE.DAT",
+        dir + "/../MGS/FACE.DAT",
+        "data/disc1/MGS/FACE.DAT",
+        dir + "/../../data/disc1/MGS/FACE.DAT",
+    };
+    for (auto &c : candidates) {
+        if (access(c.c_str(), R_OK) == 0) return c;
+    }
+    return "";
+}
+
+// Apply face mapping: populate g_faces from g_gameFaces + g_faceMapping
+static void applyFaceMapping() {
+    for (auto &gf : g_gameFaces) {
+        auto it = g_faceMapping.find(gf.code);
+        if (it != g_faceMapping.end()) {
+            gf.mappedName = it->second;
+            // Only add to g_faces if not already loaded (PNG fallback)
+            if (g_faces.find(it->second) == g_faces.end()) {
+                g_faces[it->second] = gf.base;
+            }
+        }
+    }
+}
+
 static bool loadFace(const std::string &name) {
     std::string path = g_facesDir + "/" + name + ".png";
     int w, h, channels;
@@ -122,9 +383,50 @@ static void initFaceTextures() {
     }
 }
 
+// Create mouth overlay textures (call after SDL init and applyFaceMapping)
+static void initMouthTextures() {
+    for (auto &gf : g_gameFaces) {
+        if (gf.mappedName.empty()) continue;
+        // Mouth open texture
+        if (gf.mouth1.width > 0 && gf.mouth1.height > 0) {
+            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+                (void*)gf.mouth1.pixels.data(), gf.mouth1.width, gf.mouth1.height,
+                24, gf.mouth1.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+            if (surf) {
+                SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+                SDL_FreeSurface(surf);
+                if (tex) {
+                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+                    g_mouthOpenTextures[gf.mappedName] = tex;
+                }
+            }
+            g_mouthOverlayInfo[gf.mappedName] = {gf.mouth1.x, gf.mouth1.y,
+                                                   gf.mouth1.width, gf.mouth1.height};
+        }
+        // Mouth closed texture
+        if (gf.mouth0.width > 0 && gf.mouth0.height > 0) {
+            SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+                (void*)gf.mouth0.pixels.data(), gf.mouth0.width, gf.mouth0.height,
+                24, gf.mouth0.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+            if (surf) {
+                SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+                SDL_FreeSurface(surf);
+                if (tex) {
+                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+                    g_mouthClosedTextures[gf.mappedName] = tex;
+                }
+            }
+        }
+    }
+}
+
 static void cleanupSDL() {
     for (auto &[name, tex] : g_faceTextures) SDL_DestroyTexture(tex);
     g_faceTextures.clear();
+    for (auto &[name, tex] : g_mouthOpenTextures) SDL_DestroyTexture(tex);
+    g_mouthOpenTextures.clear();
+    for (auto &[name, tex] : g_mouthClosedTextures) SDL_DestroyTexture(tex);
+    g_mouthClosedTextures.clear();
     if (g_renderer) SDL_DestroyRenderer(g_renderer);
     if (g_window) SDL_DestroyWindow(g_window);
     SDL_Quit();
@@ -896,7 +1198,7 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 const std::map<std::string, SDL_Texture*> &faceTextures,
                                 int activeTrack, int posMs, int totalMs,
                                 const std::string &caption, int scanlineY,
-                                int bankIndex = -1) {
+                                int bankIndex = -1, bool mouthOpen = false) {
     int winW, winH;
     SDL_GetWindowSize(window, &winW, &winH);
 
@@ -995,6 +1297,28 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         else
             SDL_SetTextureColorMod(tex, 55, 65, 55);
         SDL_RenderCopy(renderer, tex, NULL, &dst);
+
+        // Mouth overlay (lip-sync)
+        {
+            double faceScale = (double)faceH / 89.0;
+            bool showOpen = isActive && mouthOpen;
+            auto &mouthMap = showOpen ? g_mouthOpenTextures : g_mouthClosedTextures;
+            auto mt = mouthMap.find(slots[fi].name);
+            auto mi = g_mouthOverlayInfo.find(slots[fi].name);
+            if (mt != mouthMap.end() && mi != g_mouthOverlayInfo.end()) {
+                int mx = fx + border + (int)(mi->second.x * faceScale);
+                int my = fy + border + (int)(mi->second.y * faceScale);
+                int mw = (int)(mi->second.width * faceScale);
+                int mh = (int)(mi->second.height * faceScale);
+                SDL_Texture *mtex = mt->second;
+                if (isActive)
+                    SDL_SetTextureColorMod(mtex, 140, 255, 190);
+                else
+                    SDL_SetTextureColorMod(mtex, 55, 65, 55);
+                SDL_Rect mdst = {mx, my, mw, mh};
+                SDL_RenderCopy(renderer, mtex, NULL, &mdst);
+            }
+        }
 
         // Scanline sweep bands (active face only)
         if (isActive) {
@@ -1255,8 +1579,9 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
             }
         }
 
+        bool mouthOpen = !caption.empty();
         sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
-                            stableTrack, posMs, totalMs, caption, scanlineY, bankIndex);
+                            stableTrack, posMs, totalMs, caption, scanlineY, bankIndex, mouthOpen);
         scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
@@ -1713,6 +2038,199 @@ static std::string parseCueFile(const std::string &cuePath) {
     return "";
 }
 
+// ── Face mapper mode ──
+
+static void sdlFaceMapper() {
+    const char* charNames[] = {
+        "SNAKE","CAMPBELL","NAOMI","MEYLING","NASTASHA",
+        "OTACON","MERYL","NINJA","MILLER","WOLF",
+        "NOISY","JIMHOUSEMA","LIQUID"
+    };
+    int numChars = 13;
+
+    if (g_gameFaces.empty()) {
+        fprintf(stderr, "No faces extracted from FACE.DAT\n");
+        return;
+    }
+
+    // Create textures for all game faces
+    struct FaceEntry {
+        uint16_t code;
+        SDL_Texture *tex;
+        int w, h;
+        std::string mappedName;
+    };
+    std::vector<FaceEntry> entries;
+    for (auto &gf : g_gameFaces) {
+        SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
+            (void*)gf.base.pixels.data(), gf.base.width, gf.base.height,
+            24, gf.base.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
+        if (!surf) continue;
+        SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+        SDL_FreeSurface(surf);
+        if (!tex) continue;
+        SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+        FaceEntry fe;
+        fe.code = gf.code;
+        fe.tex = tex;
+        fe.w = gf.base.width;
+        fe.h = gf.base.height;
+        auto it = g_faceMapping.find(gf.code);
+        if (it != g_faceMapping.end()) fe.mappedName = it->second;
+        entries.push_back(fe);
+    }
+
+    int selectedFace = -1; // index in entries
+
+    bool running = true;
+    while (running && g_running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { running = false; g_running = false; break; }
+            if (ev.type == SDL_KEYDOWN) {
+                auto sym = ev.key.keysym.sym;
+                if (sym == SDLK_q) { running = false; break; }
+                if (sym == SDLK_s) {
+                    saveFaceMapping("face_mapping.txt");
+                }
+                // Number keys 1-9,0 map to charNames[0..9]
+                int charIdx = -1;
+                if (sym >= SDLK_1 && sym <= SDLK_9) charIdx = sym - SDLK_1;
+                else if (sym == SDLK_0) charIdx = 9;
+                // Also support a-c for indices 10-12
+                else if (sym == SDLK_a) charIdx = 10;
+                else if (sym == SDLK_b) charIdx = 11;
+                else if (sym == SDLK_c) charIdx = 12;
+
+                if (charIdx >= 0 && charIdx < numChars && selectedFace >= 0 && selectedFace < (int)entries.size()) {
+                    uint16_t code = entries[selectedFace].code;
+                    std::string name = charNames[charIdx];
+                    g_faceMapping[code] = name;
+                    entries[selectedFace].mappedName = name;
+                    // Update the GameFace too
+                    for (auto &gf : g_gameFaces) {
+                        if (gf.code == code) { gf.mappedName = name; break; }
+                    }
+                    fprintf(stderr, "Mapped 0x%04x -> %s\n", code, name.c_str());
+                }
+                if (sym == SDLK_u && selectedFace >= 0 && selectedFace < (int)entries.size()) {
+                    // Unmap
+                    uint16_t code = entries[selectedFace].code;
+                    g_faceMapping.erase(code);
+                    entries[selectedFace].mappedName.clear();
+                    for (auto &gf : g_gameFaces) {
+                        if (gf.code == code) { gf.mappedName.clear(); break; }
+                    }
+                }
+            }
+            if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                // Will be checked in render loop based on face rects
+                int mx = ev.button.x, my = ev.button.y;
+                // Check which face was clicked
+                int winW, winH;
+                SDL_GetWindowSize(g_window, &winW, &winH);
+                int cols = 8;
+                int pad = 6;
+                int headerH = 30;
+                int thumbW = (winW - pad * (cols + 1)) / cols;
+                int thumbH = (int)(thumbW * 89.0 / 52.0);
+                int labelH = 12;
+
+                for (int i = 0; i < (int)entries.size(); i++) {
+                    int col = i % cols;
+                    int row = i / cols;
+                    int fx = pad + col * (thumbW + pad);
+                    int fy = headerH + row * (thumbH + labelH + pad * 2);
+                    if (mx >= fx && mx < fx + thumbW && my >= fy && my < fy + thumbH) {
+                        selectedFace = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!running) break;
+
+        // Render
+        int winW, winH;
+        SDL_GetWindowSize(g_window, &winW, &winH);
+
+        SDL_SetRenderDrawColor(g_renderer, 6, 12, 6, 255);
+        SDL_RenderClear(g_renderer);
+
+        int cols = 8;
+        int pad = 6;
+        int headerH = 30;
+        int thumbW = (winW - pad * (cols + 1)) / cols;
+        int thumbH = (int)(thumbW * 89.0 / 52.0);
+        int labelH = 12;
+
+        // Title
+        sdlDrawText(g_renderer, pad, 4, "FACE MAPPER - Click face, press key to assign",
+                    {80, 200, 120, 255}, 1);
+
+        // Draw face grid
+        for (int i = 0; i < (int)entries.size(); i++) {
+            int col = i % cols;
+            int row = i / cols;
+            int fx = pad + col * (thumbW + pad);
+            int fy = headerH + row * (thumbH + labelH + pad * 2);
+
+            // Selection highlight
+            if (i == selectedFace) {
+                SDL_SetRenderDrawColor(g_renderer, 50, 150, 80, 255);
+                SDL_Rect sel = {fx - 2, fy - 2, thumbW + 4, thumbH + 4};
+                SDL_RenderDrawRect(g_renderer, &sel);
+                SDL_Rect sel2 = {fx - 1, fy - 1, thumbW + 2, thumbH + 2};
+                SDL_RenderDrawRect(g_renderer, &sel2);
+            }
+
+            // Face texture
+            SDL_Rect dst = {fx, fy, thumbW, thumbH};
+            SDL_SetTextureColorMod(entries[i].tex, 140, 255, 190);
+            SDL_RenderCopy(g_renderer, entries[i].tex, NULL, &dst);
+
+            // Code label above
+            char codeBuf[16];
+            snprintf(codeBuf, sizeof(codeBuf), "0x%04x", entries[i].code);
+            sdlDrawText(g_renderer, fx, fy + thumbH + 1, codeBuf, {50, 100, 60, 255}, 1);
+
+            // Mapped name (green if mapped)
+            if (!entries[i].mappedName.empty()) {
+                sdlDrawText(g_renderer, fx, fy + thumbH + 10, entries[i].mappedName.c_str(),
+                            {50, 220, 80, 255}, 1);
+            }
+        }
+
+        // Bottom help area
+        int helpY = winH - 60;
+        SDL_SetRenderDrawColor(g_renderer, 25, 50, 30, 255);
+        SDL_Rect divider = {pad, helpY - 4, winW - pad * 2, 1};
+        SDL_RenderFillRect(g_renderer, &divider);
+
+        // Character name legend
+        char legend1[256], legend2[256];
+        snprintf(legend1, sizeof(legend1),
+                 "1=%s 2=%s 3=%s 4=%s 5=%s 6=%s 7=%s",
+                 charNames[0], charNames[1], charNames[2], charNames[3],
+                 charNames[4], charNames[5], charNames[6]);
+        snprintf(legend2, sizeof(legend2),
+                 "8=%s 9=%s 0=%s A=%s B=%s C=%s",
+                 charNames[7], charNames[8], charNames[9],
+                 charNames[10], charNames[11], charNames[12]);
+        sdlDrawText(g_renderer, pad, helpY, legend1, {60, 140, 80, 255}, 1);
+        sdlDrawText(g_renderer, pad, helpY + 12, legend2, {60, 140, 80, 255}, 1);
+
+        sdlDrawText(g_renderer, pad, helpY + 28,
+                    "S=Save  U=Unmap  Q=Quit", {40, 100, 55, 255}, 1);
+
+        SDL_RenderPresent(g_renderer);
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+
+    // Cleanup mapper textures
+    for (auto &fe : entries) SDL_DestroyTexture(fe.tex);
+}
+
 // ── Main ──
 
 static void printUsage(const char *prog) {
@@ -1734,6 +2252,8 @@ static void printUsage(const char *prog) {
     printf("  --no-play             Don't play audio (just export)\n");
     printf("  --search <text>       Search conversations by caption text or character\n");
     printf("  --disc-file <path>    File to extract from disc image (default: MGS/VOX.DAT)\n");
+    printf("  --face-dat <path>     Path to FACE.DAT file\n");
+    printf("  --map-faces           Open face mapping GUI (requires FACE.DAT)\n");
     printf("  --info                Show file info only\n");
     printf("\nDisc images (.bin/.cue/.iso) are supported directly.\n");
 }
@@ -1756,9 +2276,11 @@ int main(int argc, char *argv[]) {
     std::string facesDir;
     std::string discFile = "MGS/VOX.DAT";
     std::string searchQuery;
+    std::string faceDatArg;
     bool useLang1 = false, useLang2 = false;
     bool noPlay = false, infoOnly = false;
     bool listBanks = false;
+    bool mapFaces = false;
     int bankNum = -1;
 
     for (int i = 2; i < argc; i++) {
@@ -1770,6 +2292,8 @@ int main(int argc, char *argv[]) {
         else if (arg == "--faces" && i + 1 < argc) facesDir = argv[++i];
         else if (arg == "--disc-file" && i + 1 < argc) discFile = argv[++i];
         else if (arg == "--search" && i + 1 < argc) searchQuery = argv[++i];
+        else if (arg == "--face-dat" && i + 1 < argc) faceDatArg = argv[++i];
+        else if (arg == "--map-faces") mapFaces = true;
         else if (arg == "--no-play") noPlay = true;
         else if (arg == "--info") infoOnly = true;
         else if (arg == "--list") listBanks = true;
@@ -1783,7 +2307,7 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, signalHandler);
 
-    // Load face images
+    // Load face images (PNG fallback)
     if (!facesDir.empty()) {
         g_facesDir = facesDir;
     } else {
@@ -1791,6 +2315,41 @@ int main(int argc, char *argv[]) {
     }
     if (!g_facesDir.empty()) {
         loadAllFaces();
+    }
+
+    // Load FACE.DAT
+    if (!faceDatArg.empty()) {
+        g_faceDatPath = faceDatArg;
+    } else {
+        g_faceDatPath = findFaceDat(inputPath);
+    }
+    if (!g_faceDatPath.empty()) {
+        parseFaceDatFile(g_faceDatPath);
+    }
+
+    // Load face mapping
+    {
+        std::string mappingPath = findFaceMappingFile(inputPath);
+        if (!mappingPath.empty()) loadFaceMapping(mappingPath);
+    }
+
+    // Apply mapping: FACE.DAT faces -> g_faces
+    if (!g_gameFaces.empty() && !g_faceMapping.empty()) {
+        applyFaceMapping();
+    }
+
+    // --map-faces mode
+    if (mapFaces) {
+        if (g_gameFaces.empty()) {
+            fprintf(stderr, "No FACE.DAT loaded. Use --face-dat <path> to specify.\n");
+            return 1;
+        }
+        initSDL();
+        sdlFaceMapper();
+        // After mapping, re-apply and proceed
+        applyFaceMapping();
+        cleanupSDL();
+        return 0;
     }
 
     // ── Disc image mode ──
@@ -1830,6 +2389,17 @@ int main(int argc, char *argv[]) {
         }
         fprintf(stderr, "Found %s: LBA=%u, size=%.1f MB\n",
                 discFile.c_str(), file.lba, file.size / (1024.0 * 1024.0));
+
+        // Try to load FACE.DAT from disc if not already loaded
+        if (g_gameFaces.empty() && g_faceDatPath.empty()) {
+            auto faceDatFile = discFindFile(disc, "MGS/FACE.DAT");
+            if (faceDatFile.size > 0) {
+                fprintf(stderr, "Found FACE.DAT on disc: LBA=%u, size=%.1f KB\n",
+                        faceDatFile.lba, faceDatFile.size / 1024.0);
+                auto faceDatData = discReadFile(disc, faceDatFile);
+                parseFaceDat(faceDatData);
+            }
+        }
 
         fprintf(stderr, "Reading from disc...\n");
         auto fileData = discReadFile(disc, file);
@@ -1877,14 +2447,14 @@ int main(int argc, char *argv[]) {
             printf("Bank %d: %dHz / %s\n", bankNum, vox.sampleRate,
                    vox.channels < 2 ? "Mono" : "Stereo");
             if (!noPlay && !infoOnly) {
-                initSDL(); initFaceTextures();
+                initSDL(); initFaceTextures(); initMouthTextures();
                 playVox(vox, useLang1, useLang2, bankNum);
                 cleanupSDL();
             }
             return 0;
         }
 
-        initSDL(); initFaceTextures();
+        initSDL(); initFaceTextures(); initMouthTextures();
         sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
         cleanupSDL();
         return 0;
@@ -1990,7 +2560,7 @@ int main(int argc, char *argv[]) {
                     printf("Exported SRT: %s\n", exportSrtPath.c_str());
             }
             if (!noPlay && !infoOnly) {
-                initSDL(); initFaceTextures();
+                initSDL(); initFaceTextures(); initMouthTextures();
                 playVox(vox, useLang1, useLang2, bankNum);
                 cleanupSDL();
             }
@@ -1998,7 +2568,7 @@ int main(int argc, char *argv[]) {
         }
 
         // Interactive browser (default for archives)
-        initSDL(); initFaceTextures();
+        initSDL(); initFaceTextures(); initMouthTextures();
         std::string archiveName = inputPath;
         auto slash = archiveName.find_last_of("/\\");
         if (slash != std::string::npos) archiveName = archiveName.substr(slash + 1);
@@ -2040,6 +2610,7 @@ int main(int argc, char *argv[]) {
 
     initSDL();
     initFaceTextures();
+    initMouthTextures();
     playVox(vox, useLang1, useLang2);
     cleanupSDL();
     return 0;
