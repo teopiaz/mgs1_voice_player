@@ -79,6 +79,7 @@ static std::string findFacesDir(const std::string &inputPath) {
         dir + "/../mgs_voice_player/data/faces",
         dir + "/data/faces",
         dir + "/faces",
+        "faces",
         "data/faces",
         "../mgs_voice_player/data/faces",
     };
@@ -632,8 +633,14 @@ static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, si
                     decodeMgsString(text);
                     if (!text.empty()) {
                         entry.allCaptions.push_back(text);
-                        if (entry.firstCaption.empty())
-                            entry.firstCaption = text;
+                        // Prefer ASCII/English captions for preview (skip if mostly non-ASCII)
+                        if (entry.firstCaption.empty() || entry.firstCaption[0] == '\\') {
+                            bool isAscii = true;
+                            for (size_t ci = 0; ci < std::min(text.size(), (size_t)10); ci++)
+                                if ((unsigned char)text[ci] > 127) { isAscii = false; break; }
+                            if (isAscii || entry.firstCaption.empty())
+                                entry.firstCaption = text;
+                        }
                     }
                     count++;
                     if (captionSize == 0) break;
@@ -1166,6 +1173,10 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
 
     int scanlineY = 0;
     g_stopPlayback = false;
+    int stableTrack = -1;     // debounced active track for face display
+    int pendingTrack = -1;    // candidate track waiting to stabilize
+    int pendingStartMs = 0;   // when the candidate track started
+    const int debounceMs = 200;
 
     while (g_running && !g_stopPlayback) {
         SDL_Event ev;
@@ -1190,6 +1201,16 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
             if (posMs >= tc.timeMs)
                 activeTrack = tc.index;
         }
+
+        // Debounce face switching: only switch if speaker holds for 200ms
+        if (activeTrack != pendingTrack) {
+            pendingTrack = activeTrack;
+            pendingStartMs = posMs;
+        }
+        if (pendingTrack != stableTrack && posMs - pendingStartMs >= debounceMs) {
+            stableTrack = pendingTrack;
+        }
+
         std::string caption;
         for (auto &c : captions) {
             if (posMs >= c.timeMs && posMs <= c.timeMs + c.durationMs) {
@@ -1199,7 +1220,7 @@ static bool playVox(VoxData &vox, bool useLang1, bool useLang2) {
         }
 
         sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
-                            activeTrack, posMs, totalMs, caption, scanlineY);
+                            stableTrack, posMs, totalMs, caption, scanlineY);
         scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
@@ -1245,7 +1266,7 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
                        const std::vector<BankEntry> &banks, bool useLang1, bool useLang2) {
     int selected = 0;
     int scrollOffset = 0;
-    const int pageSize = 18;
+    int pageSize = 35; // will be recalculated from window size
     std::string searchQuery;
     std::vector<int> filteredIndices; // empty = show all
     bool searching = false;
@@ -1372,70 +1393,85 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
         SDL_SetRenderDrawColor(g_renderer, 6, 12, 6, 255);
         SDL_RenderClear(g_renderer);
 
-        int marginX = 24;
-        int marginY = 16;
-        int scale = 2;
-        int lineH = 8 * scale + 4; // 20px per line
-        int charW = 8 * scale;
+        int marginX = 20;
+        int marginY = 12;
+        int titleScale = 2;
+        int listScale = 1;
+        int titleLineH = 8 * titleScale + 6;
+        int listLineH = 8 * listScale + 5;  // 13px per row
+        int listCharW = 8 * listScale;
 
-        // Title
         SDL_Color greenBright = {80, 200, 120, 255};
         SDL_Color greenDim    = {40, 100, 55, 255};
         SDL_Color greenActive = {100, 240, 150, 255};
-        SDL_Color white       = {210, 230, 215, 255};
-        SDL_Color dimGray     = {80, 90, 80, 255};
+        SDL_Color white       = {200, 220, 205, 255};
+        SDL_Color dimGray     = {90, 105, 90, 255};
 
+        // Title (larger)
         char titleBuf[256];
         if (searchQuery.empty()) {
-            snprintf(titleBuf, sizeof(titleBuf), "MGS1 Voice Player  --  %s (%zu conversations)",
+            snprintf(titleBuf, sizeof(titleBuf), "MGS1 Voice Player -- %s (%zu conversations)",
                      title.c_str(), banks.size());
         } else {
             snprintf(titleBuf, sizeof(titleBuf), "Search: %s (%d matches)",
                      searchQuery.c_str(), viewSize);
         }
-        sdlDrawText(g_renderer, marginX, marginY, titleBuf, greenBright, scale);
+        sdlDrawText(g_renderer, marginX, marginY, titleBuf, greenBright, titleScale);
 
         // Divider
-        int divY = marginY + lineH + 4;
+        int divY = marginY + titleLineH + 2;
         SDL_SetRenderDrawColor(g_renderer, 25, 60, 35, 255);
-        SDL_Rect divider = {marginX, divY, winW - marginX * 2, 2};
+        SDL_Rect divider = {marginX, divY, winW - marginX * 2, 1};
         SDL_RenderFillRect(g_renderer, &divider);
 
-        // Column headers
-        int headerY = divY + 8;
-        int colBank = marginX;
-        int colChara = marginX + 7 * charW;
-        int colCaption = marginX + 22 * charW;
-        sdlDrawText(g_renderer, colBank, headerY, "Bank", greenDim, scale);
-        sdlDrawText(g_renderer, colChara, headerY, "Characters", greenDim, scale);
-        sdlDrawText(g_renderer, colCaption, headerY, "Caption", greenDim, scale);
+        // Column layout (using list scale)
+        int headerY = divY + 6;
+        int colBank    = marginX;
+        int colChara   = marginX + 6 * listCharW;
+        int colCaption = marginX + 28 * listCharW;
+        int maxCharaChars = 20;
+        int maxCaptionChars = (winW - colCaption - marginX) / listCharW;
 
-        // List items
-        int listY = headerY + lineH + 4;
-        int maxCaptionChars = (winW - colCaption - marginX) / charW;
-        int end = std::min(viewSize, scrollOffset + pageSize);
+        sdlDrawText(g_renderer, colBank, headerY, "BANK", greenDim, listScale);
+        sdlDrawText(g_renderer, colChara, headerY, "CHARACTERS", greenDim, listScale);
+        sdlDrawText(g_renderer, colCaption, headerY, "CAPTION", greenDim, listScale);
+
+        // Separator line under header
+        int sepY = headerY + 8 * listScale + 3;
+        SDL_SetRenderDrawColor(g_renderer, 20, 45, 28, 255);
+        SDL_Rect sep = {marginX, sepY, winW - marginX * 2, 1};
+        SDL_RenderFillRect(g_renderer, &sep);
+
+        // Calculate how many items fit
+        int listY = sepY + 4;
+        int footerH = 40;
+        int availH = winH - listY - footerH;
+        int visibleItems = std::max(1, availH / listLineH);
+        pageSize = visibleItems;
+
+        int end = std::min(viewSize, scrollOffset + visibleItems);
 
         for (int vi = scrollOffset; vi < end; vi++) {
             int bi = getBankIndex(vi);
             auto &b = banks[bi];
-            int y = listY + (vi - scrollOffset) * lineH;
+            int y = listY + (vi - scrollOffset) * listLineH;
 
             // Selected highlight
             if (vi == selected) {
                 SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_BLEND);
-                SDL_SetRenderDrawColor(g_renderer, 30, 100, 50, 80);
-                SDL_Rect hlRect = {marginX - 4, y - 2, winW - marginX * 2 + 8, lineH};
+                SDL_SetRenderDrawColor(g_renderer, 30, 100, 50, 100);
+                SDL_Rect hlRect = {marginX - 2, y - 1, winW - marginX * 2 + 4, listLineH};
                 SDL_RenderFillRect(g_renderer, &hlRect);
                 SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
             }
 
             SDL_Color textCol = (vi == selected) ? greenActive : white;
-            SDL_Color dimCol = (vi == selected) ? greenBright : dimGray;
+            SDL_Color capCol  = (vi == selected) ? greenBright : dimGray;
 
             // Bank number
             char numBuf[16];
             snprintf(numBuf, sizeof(numBuf), "%d", bi);
-            sdlDrawText(g_renderer, colBank, y, numBuf, dimCol, scale);
+            sdlDrawText(g_renderer, colBank, y, numBuf, capCol, listScale);
 
             // Characters
             std::string charaStr;
@@ -1443,41 +1479,44 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
                 if (c > 0) charaStr += ", ";
                 charaStr += b.charas[c];
             }
-            if ((int)charaStr.length() > 14) charaStr = charaStr.substr(0, 12) + "..";
+            if ((int)charaStr.length() > maxCharaChars)
+                charaStr = charaStr.substr(0, maxCharaChars - 2) + "..";
             if (charaStr.empty()) charaStr = "-";
-            sdlDrawText(g_renderer, colChara, y, charaStr.c_str(), textCol, scale);
+            sdlDrawText(g_renderer, colChara, y, charaStr.c_str(), textCol, listScale);
 
-            // Caption preview
+            // Caption preview - skip non-ASCII garbage
             std::string preview = b.firstCaption;
-            for (auto &c : preview) if (c == '\n') c = ' ';
+            for (auto &ch : preview) if (ch == '\n') ch = ' ';
+            // Strip leading/trailing whitespace
+            while (!preview.empty() && preview[0] == ' ') preview.erase(0, 1);
             if ((int)preview.length() > maxCaptionChars - 1)
-                preview = preview.substr(0, maxCaptionChars - 4) + "...";
-            sdlDrawText(g_renderer, colCaption, y, preview.c_str(), dimCol, scale);
+                preview = preview.substr(0, maxCaptionChars - 3) + "...";
+            sdlDrawText(g_renderer, colCaption, y, preview.c_str(), capCol, listScale);
         }
 
         // Footer divider
-        int footerDivY = listY + pageSize * lineH + 4;
+        int footerDivY = winH - footerH;
         SDL_SetRenderDrawColor(g_renderer, 25, 60, 35, 255);
-        SDL_Rect footerDiv = {marginX, footerDivY, winW - marginX * 2, 2};
+        SDL_Rect footerDiv = {marginX, footerDivY, winW - marginX * 2, 1};
         SDL_RenderFillRect(g_renderer, &footerDiv);
 
         // Footer
-        int footerY = footerDivY + 8;
+        int footerY = footerDivY + 6;
         if (searching) {
             char searchBuf[256];
             snprintf(searchBuf, sizeof(searchBuf), "Search: %s_", searchQuery.c_str());
-            sdlDrawText(g_renderer, marginX, footerY, searchBuf, greenActive, scale);
-            sdlDrawText(g_renderer, marginX, footerY + lineH,
-                        "Type to search   ENTER Confirm   ESC Cancel", dimGray, scale);
+            sdlDrawText(g_renderer, marginX, footerY, searchBuf, greenActive, listScale);
+            sdlDrawText(g_renderer, marginX, footerY + listLineH,
+                        "Type to search   ENTER Confirm   ESC Cancel", dimGray, listScale);
         } else {
             sdlDrawText(g_renderer, marginX, footerY,
-                        "UP/DOWN Navigate   ENTER Play   / Search   Q Quit", greenDim, scale);
+                        "UP/DOWN Navigate   ENTER Play   / Search   Q Quit", greenDim, listScale);
             if (viewSize > 0) {
                 char posBuf[64];
-                snprintf(posBuf, sizeof(posBuf), "Showing %d-%d of %d",
+                snprintf(posBuf, sizeof(posBuf), "%d-%d of %d",
                          scrollOffset + 1, end, viewSize);
-                int posW = sdlTextWidth(posBuf, scale);
-                sdlDrawText(g_renderer, winW - marginX - posW, footerY, posBuf, dimGray, scale);
+                int posW = sdlTextWidth(posBuf, listScale);
+                sdlDrawText(g_renderer, winW - marginX - posW, footerY, posBuf, dimGray, listScale);
             }
         }
 
@@ -1790,7 +1829,7 @@ int main(int argc, char *argv[]) {
             printf("Bank %d: %dHz / %s\n", bankNum, vox.sampleRate,
                    vox.channels < 2 ? "Mono" : "Stereo");
             if (!noPlay && !infoOnly) {
-                initSDL();
+                initSDL(); initFaceTextures();
                 initFaceTextures();
                 playVox(vox, useLang1, useLang2);
                 cleanupSDL();
@@ -1798,7 +1837,7 @@ int main(int argc, char *argv[]) {
             return 0;
         }
 
-        initSDL();
+        initSDL(); initFaceTextures();
         initFaceTextures();
         sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
         cleanupSDL();
@@ -1905,7 +1944,7 @@ int main(int argc, char *argv[]) {
                     printf("Exported SRT: %s\n", exportSrtPath.c_str());
             }
             if (!noPlay && !infoOnly) {
-                initSDL();
+                initSDL(); initFaceTextures();
                 initFaceTextures();
                 playVox(vox, useLang1, useLang2);
                 cleanupSDL();
@@ -1914,7 +1953,7 @@ int main(int argc, char *argv[]) {
         }
 
         // Interactive browser (default for archives)
-        initSDL();
+        initSDL(); initFaceTextures();
         initFaceTextures();
         std::string archiveName = inputPath;
         auto slash = archiveName.find_last_of("/\\");
