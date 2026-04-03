@@ -1592,16 +1592,22 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
                 if (sym == SDLK_q || sym == SDLK_ESCAPE)
                     g_stopPlayback = true;
                 else if (sym == SDLK_RIGHT || sym == SDLK_n) {
-                    // Skip to next caption
+                    // Skip to next caption, or skip to end if on last caption
                     ma_uint64 cur;
                     ma_decoder_get_cursor_in_pcm_frames(&decoder, &cur);
                     int nowMs = (int)((double)cur / decoder.outputSampleRate * 1000);
+                    bool found = false;
                     for (auto &c : captions) {
                         if (c.timeMs > nowMs + 100) {
                             ma_uint64 target = (ma_uint64)((double)c.timeMs / 1000.0 * decoder.outputSampleRate);
                             ma_decoder_seek_to_pcm_frame(&decoder, target);
+                            found = true;
                             break;
                         }
+                    }
+                    if (!found) {
+                        // Past last caption — skip to end to trigger auto-advance
+                        ma_decoder_seek_to_pcm_frame(&decoder, totalFrames);
                     }
                 } else if (sym == SDLK_LEFT) {
                     // Go back to previous caption
