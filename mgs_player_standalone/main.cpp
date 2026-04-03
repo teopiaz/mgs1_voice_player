@@ -1351,11 +1351,11 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
                         if (selected < viewSize - 1) selected++;
                         if (selected >= scrollOffset + pageSize)
                             scrollOffset = selected - pageSize + 1;
-                    } else if (sc == SDL_SCANCODE_PAGEUP) {
+                    } else if (sc == SDL_SCANCODE_PAGEUP || sc == SDL_SCANCODE_LEFT) {
                         selected = std::max(0, selected - pageSize);
                         scrollOffset = std::max(0, scrollOffset - pageSize);
                         if (selected < scrollOffset) scrollOffset = selected;
-                    } else if (sc == SDL_SCANCODE_PAGEDOWN) {
+                    } else if (sc == SDL_SCANCODE_PAGEDOWN || sc == SDL_SCANCODE_RIGHT) {
                         selected = std::min(viewSize - 1, selected + pageSize);
                         if (selected >= scrollOffset + pageSize)
                             scrollOffset = selected - pageSize + 1;
