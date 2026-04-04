@@ -69,8 +69,9 @@ static std::string g_faceDatPath;
 
 // Face groups for per-conversation face selection
 struct FaceGroup {
-    std::vector<GameFace> faces;
-    std::set<std::string> charNames; // mapped character names in this group
+    std::vector<GameFace> faces;             // extracted faces with pixel data
+    std::vector<uint16_t> allCodes;          // ALL face codes in this group (for matching)
+    std::set<std::string> charNames;
 };
 static std::vector<FaceGroup> g_faceGroups;
 
@@ -147,6 +148,8 @@ static void parseFaceDat(const std::vector<uint8_t> &data) {
         for (uint32_t i = 0; i < faceCount; i++) {
             auto &fh = headers[i];
             if (fh.animType != 0) continue; // skip full-anim faces
+            // Track all face codes for group character matching
+            currentGroup.allCodes.push_back(fh.code);
             if (seen.count(fh.code)) continue;
 
             size_t dataStart = animBase + fh.animOff;
@@ -355,10 +358,11 @@ static void selectFaceGroup(const std::vector<std::string> &charas) {
     // Build character name sets for each group (using the mapping)
     int bestGroup = -1;
     int bestScore = -1;
+    int bestExtras = 9999;
     for (int gi = 0; gi < (int)g_faceGroups.size(); gi++) {
         std::set<std::string> groupChars;
-        for (auto &gf : g_faceGroups[gi].faces) {
-            auto it = g_faceMapping.find(gf.code);
+        for (auto code : g_faceGroups[gi].allCodes) {
+            auto it = g_faceMapping.find(code);
             if (it != g_faceMapping.end()) groupChars.insert(it->second);
         }
         // Score: count how many of the conversation's characters are in this group
@@ -366,10 +370,12 @@ static void selectFaceGroup(const std::vector<std::string> &charas) {
         for (auto &c : charas) {
             if (groupChars.count(c)) score++;
         }
-        // Prefer groups that match all characters; tiebreak by having fewer extras
-        if (score > bestScore || (score == bestScore && bestGroup >= 0 &&
-            groupChars.size() < g_faceGroups[bestGroup].faces.size())) {
+        // Extra characters in group not in conversation (fewer = tighter match)
+        int extras = (int)groupChars.size() - score;
+        // Prefer: most matched characters, then fewest extra characters
+        if (score > bestScore || (score == bestScore && extras < bestExtras)) {
             bestScore = score;
+            bestExtras = extras;
             bestGroup = gi;
         }
     }
