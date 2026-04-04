@@ -609,11 +609,12 @@ struct BankEntry {
     size_t size;
     int sampleRate;
     int channels;
+    int durationSec;  // estimated duration in seconds
     std::vector<std::string> charas;
     int numCaptionsLang1;
     int numCaptionsLang2;
-    std::string firstCaption;         // first caption text for preview
-    std::vector<std::string> allCaptions; // all captions for search
+    std::string firstCaption;
+    std::vector<std::string> allCaptions;
 };
 
 // ── VAG to WAV converter ──
@@ -1028,8 +1029,10 @@ static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, si
     entry.size = bankEnd - bankStart;
     entry.sampleRate = 0;
     entry.channels = 0;
+    entry.durationSec = 0;
     entry.numCaptionsLang1 = 0;
     entry.numCaptionsLang2 = 0;
+    int vagBytes = 0; // total VAG audio data bytes
 
     for (size_t i = bankStart; i < bankEnd; ) {
         if (i + 2 >= data.size()) break;
@@ -1038,6 +1041,9 @@ static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, si
         if (size == 0) break;
 
         switch (code) {
+        case VoxCodes::Sound:
+            vagBytes += size - 4; // subtract header
+            break;
         case VoxCodes::Lang1Header:
             if (i + 12 < data.size()) {
                 switch (GetChar(data, i + 10)) {
@@ -1095,12 +1101,24 @@ static BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, si
                     entry.numCaptionsLang1 = count;
             }
         } break;
-        case VoxCodes::End:
+        case VoxCodes::End: {
+            // Estimate duration from VAG data: 16 bytes -> 28 samples
+            if (entry.sampleRate > 0 && vagBytes > 0) {
+                int samples = (vagBytes / 16) * 28;
+                if (entry.channels >= 2) samples /= 2; // stereo: bytes contain both channels
+                entry.durationSec = samples / entry.sampleRate;
+            }
             return entry;
+        }
         default:
             break;
         }
         i += size;
+    }
+    if (entry.sampleRate > 0 && vagBytes > 0) {
+        int samples = (vagBytes / 16) * 28;
+        if (entry.channels >= 2) samples /= 2;
+        entry.durationSec = samples / entry.sampleRate;
     }
     return entry;
 }
@@ -1341,7 +1359,7 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 const std::string &caption, int scanlineY,
                                 int bankIndex = -1,
                                 int mouthFrame = 0, bool eyeBlink = false,
-                                float openAnim = 1.0f) {
+                                float openAnim = 1.0f, bool paused = false) {
     int realW, realH;
     SDL_GetWindowSize(window, &realW, &realH);
 
@@ -1668,12 +1686,42 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         sdlDrawText(renderer, textPadX, textY, wrapped.c_str(), {210, 230, 215, 255}, 2);
     }
 
-    // Bank number label (top-right corner)
-    if (bankIndex >= 0) {
-        char bankLabel[32];
-        snprintf(bankLabel, sizeof(bankLabel), "Bank %d", bankIndex);
-        int labelW = sdlTextWidth(bankLabel, 1);
-        sdlDrawText(renderer, winW - marginX - labelW, marginY, bankLabel, {50, 100, 60, 255}, 1);
+    // Bottom bar: progress + time + bank number
+    {
+        int barY = winH - 16;
+        int barX = marginX;
+        int barW = winW - marginX * 2;
+
+        // Progress bar background
+        SDL_SetRenderDrawColor(renderer, 20, 40, 25, 255);
+        SDL_Rect barBg = {barX, barY, barW, 4};
+        SDL_RenderFillRect(renderer, &barBg);
+
+        // Progress bar fill
+        int filled = totalMs > 0 ? (int)((double)posMs / totalMs * barW) : 0;
+        SDL_SetRenderDrawColor(renderer, 70, 180, 100, 255);
+        SDL_Rect barFill = {barX, barY, filled, 4};
+        SDL_RenderFillRect(renderer, &barFill);
+
+        // Time label (left)
+        char timeBuf[32];
+        snprintf(timeBuf, sizeof(timeBuf), "%d:%02d / %d:%02d",
+                 posMs / 60000, (posMs / 1000) % 60,
+                 totalMs / 60000, (totalMs / 1000) % 60);
+        sdlDrawText(renderer, barX, barY - 12, timeBuf, {50, 100, 60, 255}, 1);
+
+        // Pause indicator
+        if (paused) {
+            sdlDrawText(renderer, barX + barW / 2 - 24, barY - 12, "PAUSED", {200, 200, 80, 255}, 1);
+        }
+
+        // Bank number (right)
+        if (bankIndex >= 0) {
+            char bankLabel[32];
+            snprintf(bankLabel, sizeof(bankLabel), "Bank %d", bankIndex);
+            int labelW = sdlTextWidth(bankLabel, 1);
+            sdlDrawText(renderer, barX + barW - labelW, barY - 12, bankLabel, {50, 100, 60, 255}, 1);
+        }
     }
 
     SDL_RenderSetViewport(renderer, NULL);
@@ -1757,6 +1805,7 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
 
     int scanlineY = 0;
     float openAnim = 0.0f; // 0=closed, 1=fully open
+    bool paused = false;
     g_stopPlayback = false;
     int stableTrack = -1;     // debounced active track for face display
     int pendingTrack = -1;    // candidate track waiting to stabilize
@@ -1771,6 +1820,13 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
                 auto sym = ev.key.keysym.sym;
                 if (sym == SDLK_q || sym == SDLK_ESCAPE)
                     g_stopPlayback = true;
+                else if (sym == SDLK_SPACE) {
+                    paused = !paused;
+                    if (paused)
+                        ma_device_stop(&device);
+                    else
+                        ma_device_start(&device);
+                }
                 else if (sym == SDLK_RIGHT || sym == SDLK_n) {
                     // Skip to next caption, or skip to end if on last caption
                     ma_uint64 cur;
@@ -1870,7 +1926,7 @@ static int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex = -
 
         sdlRenderCodecFrame(g_renderer, g_window, vox, g_faceTextures,
                             stableTrack, posMs, totalMs, caption, scanlineY, bankIndex,
-                            mouthFrame, eyeBlink, openAnim);
+                            mouthFrame, eyeBlink, openAnim, paused);
         scanlineY += 2;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30fps
@@ -2089,12 +2145,14 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
         // Column layout (using list scale)
         int headerY = divY + 6;
         int colBank    = marginX;
-        int colChara   = marginX + 6 * listCharW;
-        int colCaption = marginX + 28 * listCharW;
+        int colDur     = marginX + 6 * listCharW;
+        int colChara   = marginX + 12 * listCharW;
+        int colCaption = marginX + 34 * listCharW;
         int maxCharaChars = 20;
         int maxCaptionChars = (winW - colCaption - marginX) / listCharW;
 
         sdlDrawText(g_renderer, colBank, headerY, "BANK", greenDim, listScale);
+        sdlDrawText(g_renderer, colDur, headerY, "TIME", greenDim, listScale);
         sdlDrawText(g_renderer, colChara, headerY, "CHARACTERS", greenDim, listScale);
         sdlDrawText(g_renderer, colCaption, headerY, "CAPTION", greenDim, listScale);
 
@@ -2134,6 +2192,14 @@ static void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fil
             char numBuf[16];
             snprintf(numBuf, sizeof(numBuf), "%d", bi);
             sdlDrawText(g_renderer, colBank, y, numBuf, capCol, listScale);
+
+            // Duration
+            char durBuf[16];
+            if (b.durationSec >= 60)
+                snprintf(durBuf, sizeof(durBuf), "%d:%02d", b.durationSec / 60, b.durationSec % 60);
+            else
+                snprintf(durBuf, sizeof(durBuf), "0:%02d", b.durationSec);
+            sdlDrawText(g_renderer, colDur, y, durBuf, capCol, listScale);
 
             // Characters
             std::string charaStr;
@@ -2752,7 +2818,7 @@ int main(int argc, char *argv[]) {
         if (slash != std::string::npos) archiveName = archiveName.substr(slash + 1);
 
         if (listBanks) {
-            printf("%-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Rate", "Ch", "Characters", "Captions");
+            printf("%-6s  %-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Time", "Rate", "Ch", "Characters", "Captions");
             for (size_t i = 0; i < banks.size(); i++) {
                 auto &b = banks[i];
                 std::string charaStr;
@@ -2761,8 +2827,13 @@ int main(int argc, char *argv[]) {
                     charaStr += b.charas[c];
                 }
                 if (charaStr.empty()) charaStr = "-";
-                printf("%-6zu  %-6d  %-4d  %-40s  %d\n",
-                       i, b.sampleRate, b.channels, charaStr.c_str(),
+                char durStr[16];
+                if (b.durationSec >= 60)
+                    snprintf(durStr, sizeof(durStr), "%d:%02d", b.durationSec / 60, b.durationSec % 60);
+                else
+                    snprintf(durStr, sizeof(durStr), "0:%02d", b.durationSec);
+                printf("%-6zu  %-6s  %-6d  %-4d  %-40s  %d\n",
+                       i, durStr, b.sampleRate, b.channels, charaStr.c_str(),
                        b.numCaptionsLang1 + b.numCaptionsLang2);
             }
             return 0;
@@ -2820,7 +2891,7 @@ int main(int argc, char *argv[]) {
 
         // --list mode
         if (listBanks) {
-            printf("%-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Rate", "Ch", "Characters", "Captions");
+            printf("%-6s  %-6s  %-6s  %-4s  %-40s  %s\n", "Bank", "Time", "Rate", "Ch", "Characters", "Captions");
             for (size_t i = 0; i < banks.size(); i++) {
                 auto &b = banks[i];
                 std::string charaStr;
@@ -2829,8 +2900,13 @@ int main(int argc, char *argv[]) {
                     charaStr += b.charas[c];
                 }
                 if (charaStr.empty()) charaStr = "-";
-                printf("%-6zu  %-6d  %-4d  %-40s  %d\n",
-                       i, b.sampleRate, b.channels, charaStr.c_str(),
+                char durStr[16];
+                if (b.durationSec >= 60)
+                    snprintf(durStr, sizeof(durStr), "%d:%02d", b.durationSec / 60, b.durationSec % 60);
+                else
+                    snprintf(durStr, sizeof(durStr), "0:%02d", b.durationSec);
+                printf("%-6zu  %-6s  %-6d  %-4d  %-40s  %d\n",
+                       i, durStr, b.sampleRate, b.channels, charaStr.c_str(),
                        b.numCaptionsLang1 + b.numCaptionsLang2);
             }
             return 0;
