@@ -694,8 +694,10 @@ bool decodeMdecFrame(const uint8_t *mdecData, int dataSize,
 
     int blk[6 * DSIZE2];
 
-    for (int my = 0; my < mbH; my++) {
-        for (int mx = 0; mx < mbW; mx++) {
+    // PS1 MDEC outputs macroblocks in column-major order
+    // (16-pixel wide strips, top-to-bottom, then left-to-right)
+    for (int mx = 0; mx < mbW; mx++) {
+        for (int my = 0; my < mbH; my++) {
             if (br.atEnd()) goto done;
             vlc2blk(blk, br, qscale, iq_y, iq_uv);
 
