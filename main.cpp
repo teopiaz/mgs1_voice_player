@@ -22,6 +22,7 @@
 #include "playback.h"
 #include "export.h"
 #include "radio.h"
+#include "fmv.h"
 
 #include <SDL.h>
 
@@ -69,6 +70,9 @@ static void printUsage(const char *prog) {
     printf("  --disc-file <path>    File to extract from disc image (default: MGS/VOX.DAT)\n");
     printf("  --face-dat <path>     Path to FACE.DAT file\n");
     printf("  --info                Show file info only\n");
+    printf("\nFMV playback (ZMOVIE.STR):\n");
+    printf("  --fmv <n>             Play FMV movie #n\n");
+    printf("  --list-fmv            List available FMV movies\n");
     printf("\nDisc images (.bin/.cue/.iso) are supported directly.\n");
 }
 
@@ -116,7 +120,9 @@ int main(int argc, char *argv[]) {
     bool useLang1 = false, useLang2 = false;
     bool noPlay = false, infoOnly = false;
     bool listBanks = false;
+    bool listFmv = false;
     int bankNum = -1;
+    int fmvNum = -1;
 
     for (int i = 2; i < argc; i++) {
         std::string arg = argv[i];
@@ -131,6 +137,8 @@ int main(int argc, char *argv[]) {
         else if (arg == "--no-play") noPlay = true;
         else if (arg == "--info") infoOnly = true;
         else if (arg == "--list") listBanks = true;
+        else if (arg == "--list-fmv") listFmv = true;
+        else if (arg == "--fmv" && i + 1 < argc) fmvNum = atoi(argv[++i]);
         else if (arg == "--bank" && i + 1 < argc) bankNum = atoi(argv[++i]);
         else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
@@ -140,6 +148,92 @@ int main(int argc, char *argv[]) {
     }
 
     signal(SIGINT, signalHandler);
+
+    // ── FMV mode: handle ZMOVIE.STR files ──
+    // Check if the input is a ZMOVIE.STR file or if --fmv/--list-fmv was specified
+    if (fmvNum >= 0 || listFmv) {
+        std::vector<uint8_t> strData;
+
+        if (isDiscImage(inputPath)) {
+            // Extract ZMOVIE.STR from disc
+            std::string binPath = inputPath;
+            std::string upperPath = inputPath;
+            std::transform(upperPath.begin(), upperPath.end(), upperPath.begin(), ::toupper);
+            if (upperPath.size() >= 4 && upperPath.substr(upperPath.size() - 4) == ".CUE") {
+                binPath = parseCueFile(inputPath);
+                if (binPath.empty()) {
+                    fprintf(stderr, "Failed to parse .cue file: %s\n", inputPath.c_str());
+                    return 1;
+                }
+            }
+            DiscImage disc;
+            disc.fp = fopen(binPath.c_str(), "rb");
+            if (!disc.fp) {
+                fprintf(stderr, "Failed to open disc image: %s\n", binPath.c_str());
+                return 1;
+            }
+            if (!discDetectFormat(disc)) {
+                fprintf(stderr, "Not a valid disc image: %s\n", binPath.c_str());
+                fclose(disc.fp);
+                return 1;
+            }
+            auto file = discFindFile(disc, "MGS/ZMOVIE.STR");
+            if (file.size == 0) {
+                fprintf(stderr, "ZMOVIE.STR not found on disc.\n");
+                fclose(disc.fp);
+                return 1;
+            }
+            fprintf(stderr, "Found ZMOVIE.STR: LBA=%u, size=%.1f MB\n",
+                    file.lba, file.size / (1024.0 * 1024.0));
+            strData = discReadFile(disc, file);
+            fclose(disc.fp);
+        } else {
+            // Load directly from file
+            std::ifstream file(inputPath, std::ios::binary);
+            if (!file) {
+                fprintf(stderr, "Failed to open: %s\n", inputPath.c_str());
+                return 1;
+            }
+            strData.assign(std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>());
+            file.close();
+        }
+
+        if (!isZmovieStr(strData)) {
+            fprintf(stderr, "File does not appear to be a valid ZMOVIE.STR.\n");
+            return 1;
+        }
+
+        if (listFmv) {
+            listFmvMovies(strData);
+            return 0;
+        }
+
+        initSDL();
+        playFmv(strData, fmvNum);
+        cleanupSDL();
+        return 0;
+    }
+
+    // Also auto-detect ZMOVIE.STR if loaded as a regular file
+    {
+        std::string upper = inputPath;
+        std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+        if (upper.find("ZMOVIE.STR") != std::string::npos) {
+            std::ifstream file(inputPath, std::ios::binary);
+            if (file) {
+                std::vector<uint8_t> strData((std::istreambuf_iterator<char>(file)),
+                                              std::istreambuf_iterator<char>());
+                file.close();
+                if (isZmovieStr(strData)) {
+                    // Default to listing movies
+                    listFmvMovies(strData);
+                    printf("\nUse --fmv <n> to play a movie.\n");
+                    return 0;
+                }
+            }
+        }
+    }
 
     // Load face images (PNG fallback)
     if (!facesDir.empty()) {
