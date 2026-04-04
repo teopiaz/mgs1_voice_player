@@ -469,7 +469,7 @@ static void initSDL() {
     SDL_Init(SDL_INIT_VIDEO);
     g_window = SDL_CreateWindow("MGS1 Voice Player",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        768, 576, SDL_WINDOW_SHOWN);
+        768, 576, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
     g_renderer = SDL_CreateRenderer(g_window, -1,
         SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
 }
@@ -1342,16 +1342,40 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
                                 int bankIndex = -1,
                                 int mouthFrame = 0, bool eyeBlink = false,
                                 float openAnim = 1.0f) {
-    int winW, winH;
-    SDL_GetWindowSize(window, &winW, &winH);
+    int realW, realH;
+    SDL_GetWindowSize(window, &realW, &realH);
+
+    // Clear entire window to black (letterbox bars)
+    SDL_RenderSetViewport(renderer, NULL);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+
+    // Compute 4:3 viewport that fits within the window
+    int viewW, viewH, viewX, viewY;
+    if (realW * 3 > realH * 4) {
+        // Window is wider than 4:3 — pillarbox
+        viewH = realH;
+        viewW = realH * 4 / 3;
+    } else {
+        // Window is taller than 4:3 — letterbox
+        viewW = realW;
+        viewH = realW * 3 / 4;
+    }
+    viewX = (realW - viewW) / 2;
+    viewY = (realH - viewH) / 2;
+    SDL_Rect viewport = {viewX, viewY, viewW, viewH};
+    SDL_RenderSetViewport(renderer, &viewport);
+
+    int winW = viewW, winH = viewH;
 
     // Margins (like the original's dark border area)
-    int marginX = winW / 12;  // ~64px at 768
-    int marginY = winH / 16;  // ~36px at 576
+    int marginX = winW / 12;
+    int marginY = winH / 16;
 
     // Dark background
     SDL_SetRenderDrawColor(renderer, 6, 12, 6, 255);
-    SDL_RenderClear(renderer);
+    SDL_Rect bgRect = {0, 0, winW, winH};
+    SDL_RenderFillRect(renderer, &bgRect);
 
     // Codec panel occupies upper ~58% of window (faces + freq display)
     int codecH = (int)(winH * 0.58);
@@ -1652,6 +1676,7 @@ static void sdlRenderCodecFrame(SDL_Renderer *renderer, SDL_Window *window,
         sdlDrawText(renderer, winW - marginX - labelW, marginY, bankLabel, {50, 100, 60, 255}, 1);
     }
 
+    SDL_RenderSetViewport(renderer, NULL);
     SDL_RenderPresent(renderer);
 }
 
