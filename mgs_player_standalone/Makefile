@@ -1,10 +1,7 @@
 CXX = c++
 CXXFLAGS = -std=c++17 -O2 -Wall -Wno-unused-function
-LDFLAGS =
-
-# SDL2
 CXXFLAGS += $(shell sdl2-config --cflags)
-LDFLAGS += $(shell sdl2-config --libs)
+LDFLAGS = $(shell sdl2-config --libs)
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -14,14 +11,19 @@ else ifeq ($(UNAME_S),Linux)
 endif
 
 TARGET = mgs_player
-SRC = main.cpp
+SRCS = main.cpp vox.cpp face.cpp disc.cpp codec.cpp sdl_state.cpp browser.cpp playback.cpp export.cpp
+OBJS = $(SRCS:.cpp=.o)
+HDRS = vox.h face.h disc.h codec.h sdl_state.h playback.h export.h
 
 all: $(TARGET)
 
-$(TARGET): $(SRC) font.h miniaudio.h stb_image.h
-	$(CXX) $(CXXFLAGS) -o $(TARGET) $(SRC) $(LDFLAGS)
+$(TARGET): $(OBJS)
+	$(CXX) $(CXXFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS)
+
+%.o: %.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(OBJS)
 
 .PHONY: all clean
