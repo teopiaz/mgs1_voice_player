@@ -63,7 +63,7 @@ void parseFaceDat(const std::vector<uint8_t> &data);
 bool parseFaceDatFile(const std::string &path);
 std::string findFaceDat(const std::string &inputPath);
 void applyFaceMapping();
-void selectFaceGroup(const std::vector<std::string> &charas);
+void selectFaceGroup(const std::vector<std::string> &charas, int bankIndex = -1);
 
 // PNG face loading (requires stb_image)
 bool loadFace(const std::string &name);

@@ -14,9 +14,9 @@ else ifeq ($(UNAME_S),Linux)
 endif
 
 TARGET ?= mgs_player
-SRCS = main.cpp vox.cpp face.cpp disc.cpp codec.cpp sdl_state.cpp browser.cpp playback.cpp export.cpp
+SRCS = main.cpp vox.cpp face.cpp disc.cpp codec.cpp sdl_state.cpp browser.cpp playback.cpp export.cpp radio.cpp
 OBJS = $(SRCS:.cpp=.o)
-HDRS = vox.h face.h disc.h codec.h sdl_state.h playback.h export.h
+HDRS = vox.h face.h disc.h codec.h sdl_state.h playback.h export.h radio.h
 
 all: $(TARGET)
 

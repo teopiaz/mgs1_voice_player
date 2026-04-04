@@ -26,7 +26,7 @@ int playVox(VoxData &vox, bool useLang1, bool useLang2, int bankIndex) {
 
     // Select best face group for this conversation's characters and refresh textures
     if (!g_faceGroups.empty()) {
-        selectFaceGroup(vox.charas);
+        selectFaceGroup(vox.charas, bankIndex);
         for (auto &[name, tex] : g_faceTextures) SDL_DestroyTexture(tex);
         g_faceTextures.clear();
         initFaceTextures();

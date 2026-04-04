@@ -21,6 +21,7 @@
 #include "sdl_state.h"
 #include "playback.h"
 #include "export.h"
+#include "radio.h"
 
 #include <SDL.h>
 
@@ -75,6 +76,29 @@ static bool isArchive(const std::string &path) {
     std::string upper = path;
     std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
     return upper.size() >= 4 && upper.substr(upper.size() - 4) == ".DAT";
+}
+
+static std::string findRadioDat(const std::string &inputPath) {
+    auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
+    std::vector<std::string> candidates = {
+        dir + "/RADIO.DAT",
+        dir + "/../MGS/RADIO.DAT",
+    };
+    for (auto &c : candidates) {
+        if (access(c.c_str(), R_OK) == 0) return c;
+    }
+    return "";
+}
+
+static void loadRadioAndSetAssignments(const std::vector<uint8_t> &radioData,
+                                        const std::vector<BankEntry> &banks) {
+    if (radioData.empty() || banks.empty()) return;
+    std::vector<size_t> bankOffsets;
+    bankOffsets.reserve(banks.size());
+    for (auto &b : banks) bankOffsets.push_back(b.offset);
+    auto assignments = parseRadioFaceAssignments(radioData, bankOffsets);
+    if (!assignments.empty())
+        setRadioFaceAssignments(assignments);
 }
 
 int main(int argc, char *argv[]) {
@@ -215,6 +239,15 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        // Try to load RADIO.DAT from disc for face assignments
+        std::vector<uint8_t> radioData;
+        auto radioDatFile = discFindFile(disc, "MGS/RADIO.DAT");
+        if (radioDatFile.size > 0) {
+            fprintf(stderr, "Found RADIO.DAT on disc: LBA=%u, size=%.1f KB\n",
+                    radioDatFile.lba, radioDatFile.size / 1024.0);
+            radioData = discReadFile(disc, radioDatFile);
+        }
+
         fprintf(stderr, "Reading from disc...\n");
         auto fileData = discReadFile(disc, file);
         fclose(disc.fp);
@@ -222,6 +255,10 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Scanning banks...\n");
         auto banks = scanArchive(fileData);
         fprintf(stderr, "Found %zu conversations\n", banks.size());
+
+        // Parse RADIO.DAT face assignments
+        if (!radioData.empty() && !banks.empty())
+            loadRadioAndSetAssignments(radioData, banks);
 
         if (banks.empty()) return 1;
 
@@ -299,6 +336,19 @@ int main(int argc, char *argv[]) {
         if (banks.empty()) {
             fprintf(stderr, "No conversations found in archive.\n");
             return 1;
+        }
+
+        // Try to load RADIO.DAT from filesystem for face assignments
+        std::string radioDatPath = findRadioDat(inputPath);
+        if (!radioDatPath.empty()) {
+            fprintf(stderr, "Loading RADIO.DAT from %s\n", radioDatPath.c_str());
+            std::ifstream radioFile(radioDatPath, std::ios::binary);
+            if (radioFile) {
+                std::vector<uint8_t> radioData((std::istreambuf_iterator<char>(radioFile)),
+                                                std::istreambuf_iterator<char>());
+                radioFile.close();
+                loadRadioAndSetAssignments(radioData, banks);
+            }
         }
 
         // --list mode

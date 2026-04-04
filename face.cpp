@@ -1,4 +1,5 @@
 #include "face.h"
+#include "radio.h"
 #include "stb_image.h"
 
 #include <SDL.h>
@@ -271,8 +272,60 @@ void applyFaceMapping() {
     }
 }
 
+// Apply exact face assignments from RADIO.DAT for a specific bank.
+// Returns true if exact assignments were applied.
+static bool applyRadioFaceAssignment(int bankIndex) {
+    const BankFaceAssignment *assignment = getRadioFaceAssignment(bankIndex);
+    if (!assignment) return false;
+
+    bool applied = false;
+    for (auto &[charaName, faceCode] : assignment->faces) {
+        // Find the GameFace with this code in g_gameFaces
+        for (auto &gf : g_gameFaces) {
+            if (gf.code == faceCode) {
+                g_faces[charaName] = gf.base;
+                g_activeFaceCode[charaName] = gf.code;
+                applied = true;
+                break;
+            }
+        }
+        // Also check face groups (some faces might only be in groups)
+        if (!applied || g_activeFaceCode[charaName] != faceCode) {
+            for (auto &group : g_faceGroups) {
+                for (auto &gf : group.faces) {
+                    if (gf.code == faceCode) {
+                        g_faces[charaName] = gf.base;
+                        g_activeFaceCode[charaName] = gf.code;
+                        applied = true;
+                        break;
+                    }
+                }
+                if (g_activeFaceCode.count(charaName) && g_activeFaceCode[charaName] == faceCode)
+                    break;
+            }
+        }
+    }
+    return applied;
+}
+
 // Select the best face group for a conversation's character set
-void selectFaceGroup(const std::vector<std::string> &charas) {
+void selectFaceGroup(const std::vector<std::string> &charas, int bankIndex) {
+    // First, try exact face assignments from RADIO.DAT
+    if (bankIndex >= 0 && applyRadioFaceAssignment(bankIndex)) {
+        // Exact assignments applied. Fill in any missing characters
+        // that weren't in the RADIO.DAT assignment using the heuristic.
+        // Check if all characters have faces
+        bool allMapped = true;
+        for (auto &c : charas) {
+            if (g_activeFaceCode.find(c) == g_activeFaceCode.end()) {
+                allMapped = false;
+                break;
+            }
+        }
+        if (allMapped) return; // all done
+        // Fall through to heuristic for remaining characters
+    }
+
     if (g_faceGroups.empty() || g_faceMapping.empty()) return;
 
     int bestGroup = -1;
@@ -299,10 +352,16 @@ void selectFaceGroup(const std::vector<std::string> &charas) {
     if (bestGroup < 0) return;
 
     std::set<std::string> updated;
+    // Preserve any characters already set by RADIO.DAT exact assignment
+    for (auto &c : charas) {
+        if (g_activeFaceCode.count(c)) updated.insert(c);
+    }
+
     // First pass: set primary faces
     for (auto &gf : g_faceGroups[bestGroup].faces) {
         auto it = g_faceMapping.find(gf.code);
         if (it == g_faceMapping.end()) continue;
+        if (updated.count(it->second)) continue; // already set by RADIO.DAT
         auto pi = g_primaryFace.find(it->second);
         if (pi != g_primaryFace.end() && pi->second == gf.code) {
             g_faces[it->second] = gf.base;
@@ -358,12 +417,7 @@ void loadAllFaces() {
 std::string findFacesDir(const std::string &inputPath) {
     auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
     std::vector<std::string> candidates = {
-        dir + "/../mgs_voice_player/data/faces",
-        dir + "/data/faces",
-        dir + "/faces",
         "faces",
-        "data/faces",
-        "../mgs_voice_player/data/faces",
     };
     for (auto &c : candidates) {
         std::string test = c + "/SNAKE.png";
