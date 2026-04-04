@@ -376,12 +376,32 @@ static void selectFaceGroup(const std::vector<std::string> &charas) {
 
     if (bestGroup < 0) return;
 
-    // Update g_faces and g_activeFaceCode from the selected group
+    // Update g_faces and g_activeFaceCode from the selected group.
+    // For each character: use the primary face if it exists in this group,
+    // otherwise use the first face with mouth sprites (a "talking" face).
+    std::set<std::string> updated;
+    // First pass: set primary faces
     for (auto &gf : g_faceGroups[bestGroup].faces) {
         auto it = g_faceMapping.find(gf.code);
-        if (it != g_faceMapping.end()) {
+        if (it == g_faceMapping.end()) continue;
+        auto pi = g_primaryFace.find(it->second);
+        if (pi != g_primaryFace.end() && pi->second == gf.code) {
             g_faces[it->second] = gf.base;
             g_activeFaceCode[it->second] = gf.code;
+            updated.insert(it->second);
+        }
+    }
+    // Second pass: fill in characters that weren't set by primary,
+    // preferring faces with mouth sprites
+    for (auto &gf : g_faceGroups[bestGroup].faces) {
+        auto it = g_faceMapping.find(gf.code);
+        if (it == g_faceMapping.end() || updated.count(it->second)) continue;
+        bool hasMouth = gf.mouth0.width > 0 || gf.mouth1.width > 0;
+        bool alreadySet = g_activeFaceCode.count(it->second) > 0;
+        if (!alreadySet || hasMouth) {
+            g_faces[it->second] = gf.base;
+            g_activeFaceCode[it->second] = gf.code;
+            if (hasMouth) updated.insert(it->second);
         }
     }
 }
