@@ -1,0 +1,6 @@
+data/
+*.o
+mgs_player
+mgs_player.exe
+.DS_Store
+face_mapping.txt
