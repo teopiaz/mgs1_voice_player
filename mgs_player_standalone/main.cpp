@@ -64,6 +64,7 @@ struct GameFace {
 
 static std::vector<GameFace> g_gameFaces; // flat list (all groups, deduped for mapping UI)
 static std::map<uint16_t, std::string> g_faceMapping; // code -> character name
+static std::map<std::string, uint16_t> g_primaryFace; // character name -> primary face code
 static std::string g_faceDatPath;
 
 // Face groups for per-conversation face selection
@@ -254,6 +255,7 @@ static bool parseFaceDatFile(const std::string &path) {
 
 static void loadFaceMapping(const std::string &path) {
     g_faceMapping.clear();
+    g_primaryFace.clear();
     std::ifstream f(path);
     if (!f) return;
     std::string line;
@@ -262,12 +264,20 @@ static void loadFaceMapping(const std::string &path) {
         if (eq == std::string::npos) continue;
         std::string hexStr = line.substr(0, eq);
         std::string name = line.substr(eq + 1);
-        // Trim whitespace
         while (!name.empty() && (name.back() == '\r' || name.back() == '\n' || name.back() == ' '))
             name.pop_back();
+        // Check for primary marker '*'
+        bool isPrimary = false;
+        if (!name.empty() && name.back() == '*') {
+            isPrimary = true;
+            name.pop_back();
+        }
         uint16_t code = (uint16_t)strtoul(hexStr.c_str(), nullptr, 16);
-        if (code != 0 && !name.empty())
+        if (code != 0 && !name.empty()) {
             g_faceMapping[code] = name;
+            if (isPrimary || g_primaryFace.find(name) == g_primaryFace.end())
+                g_primaryFace[name] = code;
+        }
     }
     fprintf(stderr, "Loaded %zu face mappings from %s\n", g_faceMapping.size(), path.c_str());
 }
@@ -281,7 +291,10 @@ static void saveFaceMapping(const std::string &path) {
     for (auto &[code, name] : g_faceMapping) {
         char buf[32];
         snprintf(buf, sizeof(buf), "0x%04x", code);
-        f << buf << "=" << name << "\n";
+        bool isPrimary = false;
+        auto pi = g_primaryFace.find(name);
+        if (pi != g_primaryFace.end() && pi->second == code) isPrimary = true;
+        f << buf << "=" << name << (isPrimary ? "*" : "") << "\n";
     }
     fprintf(stderr, "Saved %zu face mappings to %s\n", g_faceMapping.size(), path.c_str());
 }
@@ -316,15 +329,20 @@ static std::string findFaceDat(const std::string &inputPath) {
 
 // Apply face mapping: populate g_faces from g_gameFaces + g_faceMapping
 static void applyFaceMapping() {
+    // First pass: set mapped names on all game faces
     for (auto &gf : g_gameFaces) {
         auto it = g_faceMapping.find(gf.code);
-        if (it != g_faceMapping.end()) {
+        if (it != g_faceMapping.end())
             gf.mappedName = it->second;
-            // Only add to g_faces if not already loaded (PNG fallback)
-            if (g_faces.find(it->second) == g_faces.end()) {
-                g_faces[it->second] = gf.base;
-                g_activeFaceCode[it->second] = gf.code;
-            }
+    }
+    // Second pass: populate g_faces, preferring primary face codes
+    for (auto &gf : g_gameFaces) {
+        if (gf.mappedName.empty()) continue;
+        auto pi = g_primaryFace.find(gf.mappedName);
+        bool isPrimary = (pi != g_primaryFace.end() && pi->second == gf.code);
+        if (g_faces.find(gf.mappedName) == g_faces.end() || isPrimary) {
+            g_faces[gf.mappedName] = gf.base;
+            g_activeFaceCode[gf.mappedName] = gf.code;
         }
     }
 }
@@ -2370,6 +2388,7 @@ static void sdlFaceMapper() {
             }
             if (ev.type == SDL_MOUSEBUTTONDOWN) {
                 int mx = ev.button.x, my = ev.button.y;
+                bool isRightClick = (ev.button.button == SDL_BUTTON_RIGHT);
                 for (int i = pageStart; i < pageEnd; i++) {
                     int vi = i - pageStart;
                     int col = vi % cols;
@@ -2377,7 +2396,14 @@ static void sdlFaceMapper() {
                     int fx = pad + col * (thumbW + pad);
                     int fy = headerH + row * cellH;
                     if (mx >= fx && mx < fx + thumbW && my >= fy && my < fy + thumbH) {
-                        selectedFace = i;
+                        if (isRightClick && !entries[i].mappedName.empty()) {
+                            // Right-click: set as primary face for this character
+                            g_primaryFace[entries[i].mappedName] = entries[i].code;
+                            fprintf(stderr, "Set 0x%04x as primary for %s\n",
+                                    entries[i].code, entries[i].mappedName.c_str());
+                        } else {
+                            selectedFace = i;
+                        }
                         break;
                     }
                 }
@@ -2423,10 +2449,16 @@ static void sdlFaceMapper() {
             snprintf(codeBuf, sizeof(codeBuf), "0x%04x", entries[i].code);
             sdlDrawText(g_renderer, fx, fy + thumbH + 2, codeBuf, {50, 100, 60, 255}, 1);
 
-            // Mapped name
+            // Mapped name + primary marker
             if (!entries[i].mappedName.empty()) {
-                sdlDrawText(g_renderer, fx, fy + thumbH + 12, entries[i].mappedName.c_str(),
-                            {50, 220, 80, 255}, 1);
+                bool isPrimary = false;
+                auto pi = g_primaryFace.find(entries[i].mappedName);
+                if (pi != g_primaryFace.end() && pi->second == entries[i].code)
+                    isPrimary = true;
+                std::string label = entries[i].mappedName;
+                if (isPrimary) label += " *";
+                SDL_Color labelCol = isPrimary ? SDL_Color{255, 220, 50, 255} : SDL_Color{50, 220, 80, 255};
+                sdlDrawText(g_renderer, fx, fy + thumbH + 12, label.c_str(), labelCol, 1);
             }
         }
 
@@ -2443,7 +2475,7 @@ static void sdlFaceMapper() {
                     "8=NINJA 9=MILLER 0=WOLF A=NOISY B=JIMHOUSEMA C=LIQUID",
                     {60, 140, 80, 255}, 1);
         sdlDrawText(g_renderer, pad, helpY + 28,
-                    "Click face + press key to assign  S=Save  U=Unmap  Q=Quit",
+                    "Left-click+key=Assign  Right-click=Set primary (*)  S=Save  U=Unmap  Q=Quit",
                     {40, 100, 55, 255}, 1);
 
         char mappedBuf[64];
