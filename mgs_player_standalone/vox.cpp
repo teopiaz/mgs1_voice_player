@@ -552,25 +552,35 @@ std::vector<BankEntry> scanArchive(const std::vector<uint8_t> &data) {
 
 // ── Search ──
 
+// Case-insensitive substring search without creating string copies
+static bool containsCI(const std::string &haystack, const std::string &needle) {
+    if (needle.empty()) return true;
+    if (haystack.size() < needle.size()) return false;
+    for (size_t i = 0; i <= haystack.size() - needle.size(); i++) {
+        bool found = true;
+        for (size_t j = 0; j < needle.size(); j++) {
+            if (tolower((unsigned char)haystack[i+j]) != tolower((unsigned char)needle[j])) {
+                found = false;
+                break;
+            }
+        }
+        if (found) return true;
+    }
+    return false;
+}
+
 std::vector<int> searchBanks(const std::vector<BankEntry> &banks, const std::string &query) {
-    std::string q = query;
-    std::transform(q.begin(), q.end(), q.begin(), ::tolower);
+    if (query.empty()) return {};
     std::vector<int> results;
     for (int i = 0; i < (int)banks.size(); i++) {
         auto &b = banks[i];
         bool match = false;
-        // Search character names
         for (auto &name : b.charas) {
-            std::string lower = name;
-            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-            if (lower.find(q) != std::string::npos) { match = true; break; }
+            if (containsCI(name, query)) { match = true; break; }
         }
-        // Search captions
         if (!match) {
             for (auto &cap : b.allCaptions) {
-                std::string lower = cap;
-                std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-                if (lower.find(q) != std::string::npos) { match = true; break; }
+                if (containsCI(cap, query)) { match = true; break; }
             }
         }
         if (match) results.push_back(i);

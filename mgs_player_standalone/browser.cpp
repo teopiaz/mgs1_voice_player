@@ -81,6 +81,9 @@ void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fileData,
                         filteredIndices.clear();
                         selected = 0;
                         scrollOffset = 0;
+                        // Flush pending TEXTINPUT events so the '/' char doesn't
+                        // get appended to the search query
+                        SDL_FlushEvent(SDL_TEXTINPUT);
                     } else if (sym == SDLK_ESCAPE) {
                         if (!searchQuery.empty()) {
                             searchQuery.clear();
