@@ -62,10 +62,50 @@ struct GameFace {
     std::string mappedName; // character name (from mapping file)
 };
 
-static std::vector<GameFace> g_gameFaces; // flat list (all groups, deduped for mapping UI)
-static std::map<uint16_t, std::string> g_faceMapping; // code -> character name
-static std::map<std::string, uint16_t> g_primaryFace; // character name -> primary face code
+static std::vector<GameFace> g_gameFaces;
+static std::map<uint16_t, std::string> g_faceMapping;
+static std::map<std::string, uint16_t> g_primaryFace;
 static std::string g_faceDatPath;
+
+static void initFaceMapping() {
+    struct { uint16_t code; const char *name; bool primary; } mappings[] = {
+        {0x0b7e,"SNAKE",false},{0x0d84,"SNAKE",false},{0x1c7e,"SNAKE",false},
+        {0x2089,"SNAKE",false},{0x2272,"SNAKE",false},{0x3078,"SNAKE",false},
+        {0x3108,"SNAKE",false},{0x36b4,"SNAKE",false},{0x3e2d,"SNAKE",false},
+        {0x7228,"SNAKE",false},{0xa2ca,"SNAKE",false},{0xae23,"SNAKE",false},
+        {0xbc7b,"SNAKE",false},{0xc265,"SNAKE",false},{0xda69,"SNAKE",false},
+        {0xe6eb,"SNAKE",false},{0xf73b,"SNAKE",true},
+        {0x1a37,"CAMPBELL",false},{0x3320,"CAMPBELL",true},{0x5e56,"CAMPBELL",false},
+        {0x7a11,"CAMPBELL",false},{0xa472,"CAMPBELL",false},{0xa927,"CAMPBELL",false},
+        {0xae0c,"CAMPBELL",false},{0xbb69,"CAMPBELL",false},
+        {0x21f3,"NAOMI",true},{0x25a1,"NAOMI",false},{0x68e4,"NAOMI",false},
+        {0x6f74,"NAOMI",false},{0x7c87,"NAOMI",false},{0x9cdf,"NAOMI",false},
+        {0xb176,"NAOMI",false},{0xb96e,"NAOMI",false},{0xde08,"NAOMI",false},
+        {0xf0ef,"NAOMI",false},{0xf1aa,"NAOMI",false},{0xfd17,"NAOMI",false},
+        {0x1091,"MEYLING",false},{0x2c6a,"MEYLING",false},{0x5347,"MEYLING",true},
+        {0x6244,"MEYLING",false},{0x7e7d,"MEYLING",false},{0xc60f,"MEYLING",false},
+        {0xce33,"MEYLING",false},{0xdcf4,"MEYLING",false},{0xfe9f,"MEYLING",false},
+        {0x158d,"NASTASHA",true},{0x1e41,"NASTASHA",false},{0x40c3,"NASTASHA",false},
+        {0x9079,"NASTASHA",false},
+        {0x284a,"OTACON",false},{0x3069,"OTACON",false},{0x74a7,"OTACON",false},
+        {0x9c70,"OTACON",false},{0xad5d,"OTACON",true},{0xec59,"OTACON",false},
+        {0x0cc2,"MERYL",false},{0x1162,"MERYL",false},{0x39c3,"MERYL",true},
+        {0x64f9,"MERYL",false},{0xb4af,"MERYL",false},
+        {0x17ad,"MILLER",false},{0x9cc0,"MILLER",true},{0xd6ef,"MILLER",false},
+        {0x6a21,"MILLER",false},
+        {0x124a,"WOLF",false},{0x3d63,"WOLF",false},{0x6899,"WOLF",false},
+        {0xa83c,"WOLF",false},{0xb84f,"WOLF",true},
+        {0x80d8,"LIQUID",true},{0x99c1,"LIQUID",false},
+        {0x93f9,"JIMHOUSEMA",true},{0xbf2f,"JIMHOUSEMA",false},
+    };
+    g_faceMapping.clear();
+    g_primaryFace.clear();
+    for (auto &m : mappings) {
+        g_faceMapping[m.code] = m.name;
+        if (m.primary || g_primaryFace.find(m.name) == g_primaryFace.end())
+            g_primaryFace[m.name] = m.code;
+    }
+}
 
 // Face groups for per-conversation face selection
 struct FaceGroup {
@@ -252,68 +292,6 @@ static bool parseFaceDatFile(const std::string &path) {
     if (data.size() < 16) return false;
     parseFaceDat(data);
     return !g_gameFaces.empty();
-}
-
-// ── Face mapping file ──
-
-static void loadFaceMapping(const std::string &path) {
-    g_faceMapping.clear();
-    g_primaryFace.clear();
-    std::ifstream f(path);
-    if (!f) return;
-    std::string line;
-    while (std::getline(f, line)) {
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string hexStr = line.substr(0, eq);
-        std::string name = line.substr(eq + 1);
-        while (!name.empty() && (name.back() == '\r' || name.back() == '\n' || name.back() == ' '))
-            name.pop_back();
-        // Check for primary marker '*'
-        bool isPrimary = false;
-        if (!name.empty() && name.back() == '*') {
-            isPrimary = true;
-            name.pop_back();
-        }
-        uint16_t code = (uint16_t)strtoul(hexStr.c_str(), nullptr, 16);
-        if (code != 0 && !name.empty()) {
-            g_faceMapping[code] = name;
-            if (isPrimary || g_primaryFace.find(name) == g_primaryFace.end())
-                g_primaryFace[name] = code;
-        }
-    }
-    fprintf(stderr, "Loaded %zu face mappings from %s\n", g_faceMapping.size(), path.c_str());
-}
-
-static void saveFaceMapping(const std::string &path) {
-    std::ofstream f(path);
-    if (!f) {
-        fprintf(stderr, "Failed to save face mapping to %s\n", path.c_str());
-        return;
-    }
-    for (auto &[code, name] : g_faceMapping) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "0x%04x", code);
-        bool isPrimary = false;
-        auto pi = g_primaryFace.find(name);
-        if (pi != g_primaryFace.end() && pi->second == code) isPrimary = true;
-        f << buf << "=" << name << (isPrimary ? "*" : "") << "\n";
-    }
-    fprintf(stderr, "Saved %zu face mappings to %s\n", g_faceMapping.size(), path.c_str());
-}
-
-static std::string findFaceMappingFile(const std::string &inputPath) {
-    auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
-    std::vector<std::string> candidates = {
-        "face_mapping.txt",
-        "faces/face_mapping.txt",
-        dir + "/face_mapping.txt",
-        dir + "/faces/face_mapping.txt",
-    };
-    for (auto &c : candidates) {
-        if (access(c.c_str(), R_OK) == 0) return c;
-    }
-    return "";
 }
 
 static std::string findFaceDat(const std::string &inputPath) {
@@ -2393,222 +2371,9 @@ static std::string parseCueFile(const std::string &cuePath) {
     return "";
 }
 
-// ── Face mapper mode ──
+// Face mapper removed — sdlFaceMapper was here
+// Mapping is now hardcoded in initFaceMapping()
 
-static void sdlFaceMapper() {
-    const char* charNames[] = {
-        "SNAKE","CAMPBELL","NAOMI","MEYLING","NASTASHA",
-        "OTACON","MERYL","NINJA","MILLER","WOLF",
-        "NOISY","JIMHOUSEMA","LIQUID"
-    };
-    int numChars = 13;
-
-    if (g_gameFaces.empty()) {
-        fprintf(stderr, "No faces extracted from FACE.DAT\n");
-        return;
-    }
-
-    // Create textures for all game faces
-    struct FaceEntry {
-        uint16_t code;
-        SDL_Texture *tex;
-        int w, h;
-        std::string mappedName;
-    };
-    std::vector<FaceEntry> entries;
-    for (auto &gf : g_gameFaces) {
-        SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(
-            (void*)gf.base.pixels.data(), gf.base.width, gf.base.height,
-            24, gf.base.width * 3, 0x0000FF, 0x00FF00, 0xFF0000, 0);
-        if (!surf) continue;
-        SDL_Texture *tex = SDL_CreateTextureFromSurface(g_renderer, surf);
-        SDL_FreeSurface(surf);
-        if (!tex) continue;
-        SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
-        FaceEntry fe;
-        fe.code = gf.code;
-        fe.tex = tex;
-        fe.w = gf.base.width;
-        fe.h = gf.base.height;
-        auto it = g_faceMapping.find(gf.code);
-        if (it != g_faceMapping.end()) fe.mappedName = it->second;
-        entries.push_back(fe);
-    }
-
-    int selectedFace = -1;
-    int scrollPage = 0;
-
-    bool running = true;
-    while (running && g_running) {
-        // Layout calculation (needed for both input and render)
-        int winW, winH;
-        SDL_GetWindowSize(g_window, &winW, &winH);
-        int cols = 8;
-        int pad = 8;
-        int headerH = 20;
-        int footerH = 60;
-        int thumbW = (winW - pad * (cols + 1)) / cols;
-        int thumbH = (int)(thumbW * 89.0 / 52.0);
-        int cellH = thumbH + 22 + pad;
-        int gridH = winH - headerH - footerH;
-        int rows = std::max(1, gridH / cellH);
-        int perPage = rows * cols;
-        int totalPages = ((int)entries.size() + perPage - 1) / perPage;
-        int pageStart = scrollPage * perPage;
-        int pageEnd = std::min((int)entries.size(), pageStart + perPage);
-
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) { running = false; g_running = false; break; }
-            if (ev.type == SDL_KEYDOWN) {
-                auto sym = ev.key.keysym.sym;
-                auto sc = ev.key.keysym.scancode;
-                if (sym == SDLK_q) { running = false; break; }
-                if (sym == SDLK_s) {
-                    saveFaceMapping("face_mapping.txt");
-                    fprintf(stderr, "Saved face_mapping.txt\n");
-                }
-                // Page navigation
-                if (sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_PAGEDOWN) {
-                    if (scrollPage < totalPages - 1) scrollPage++;
-                }
-                if (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_PAGEUP) {
-                    if (scrollPage > 0) scrollPage--;
-                }
-
-                // Assign character
-                int charIdx = -1;
-                if (sym >= SDLK_1 && sym <= SDLK_9) charIdx = sym - SDLK_1;
-                else if (sym == SDLK_0) charIdx = 9;
-                else if (sym == SDLK_a) charIdx = 10;
-                else if (sym == SDLK_b) charIdx = 11;
-                else if (sym == SDLK_c) charIdx = 12;
-
-                if (charIdx >= 0 && charIdx < numChars && selectedFace >= 0 && selectedFace < (int)entries.size()) {
-                    uint16_t code = entries[selectedFace].code;
-                    std::string name = charNames[charIdx];
-                    g_faceMapping[code] = name;
-                    entries[selectedFace].mappedName = name;
-                    for (auto &gf : g_gameFaces) {
-                        if (gf.code == code) { gf.mappedName = name; break; }
-                    }
-                    fprintf(stderr, "Mapped 0x%04x -> %s\n", code, name.c_str());
-                }
-                if (sym == SDLK_u && selectedFace >= 0 && selectedFace < (int)entries.size()) {
-                    uint16_t code = entries[selectedFace].code;
-                    g_faceMapping.erase(code);
-                    entries[selectedFace].mappedName.clear();
-                    for (auto &gf : g_gameFaces) {
-                        if (gf.code == code) { gf.mappedName.clear(); break; }
-                    }
-                }
-            }
-            if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                int mx = ev.button.x, my = ev.button.y;
-                bool isRightClick = (ev.button.button == SDL_BUTTON_RIGHT);
-                for (int i = pageStart; i < pageEnd; i++) {
-                    int vi = i - pageStart;
-                    int col = vi % cols;
-                    int row = vi / cols;
-                    int fx = pad + col * (thumbW + pad);
-                    int fy = headerH + row * cellH;
-                    if (mx >= fx && mx < fx + thumbW && my >= fy && my < fy + thumbH) {
-                        if (isRightClick && !entries[i].mappedName.empty()) {
-                            // Right-click: set as primary face for this character
-                            g_primaryFace[entries[i].mappedName] = entries[i].code;
-                            fprintf(stderr, "Set 0x%04x as primary for %s\n",
-                                    entries[i].code, entries[i].mappedName.c_str());
-                        } else {
-                            selectedFace = i;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (!running) break;
-
-        // Render
-        SDL_SetRenderDrawColor(g_renderer, 6, 12, 6, 255);
-        SDL_RenderClear(g_renderer);
-
-        // Title with page info
-        char titleBuf[128];
-        snprintf(titleBuf, sizeof(titleBuf),
-                 "FACE MAPPER  --  Page %d/%d (%zu faces)  [Left/Right to page]",
-                 scrollPage + 1, totalPages, entries.size());
-        sdlDrawText(g_renderer, pad, 4, titleBuf, {80, 200, 120, 255}, 1);
-
-        // Draw face grid (current page only)
-        for (int i = pageStart; i < pageEnd; i++) {
-            int vi = i - pageStart;
-            int col = vi % cols;
-            int row = vi / cols;
-            int fx = pad + col * (thumbW + pad);
-            int fy = headerH + row * cellH;
-
-            // Selection highlight
-            if (i == selectedFace) {
-                SDL_SetRenderDrawColor(g_renderer, 50, 150, 80, 255);
-                SDL_Rect sel = {fx - 2, fy - 2, thumbW + 4, thumbH + 4};
-                SDL_RenderDrawRect(g_renderer, &sel);
-                SDL_Rect sel2 = {fx - 1, fy - 1, thumbW + 2, thumbH + 2};
-                SDL_RenderDrawRect(g_renderer, &sel2);
-            }
-
-            // Face texture
-            SDL_Rect dst = {fx, fy, thumbW, thumbH};
-            SDL_SetTextureColorMod(entries[i].tex, 140, 255, 190);
-            SDL_RenderCopy(g_renderer, entries[i].tex, NULL, &dst);
-
-            // Code label
-            char codeBuf[16];
-            snprintf(codeBuf, sizeof(codeBuf), "0x%04x", entries[i].code);
-            sdlDrawText(g_renderer, fx, fy + thumbH + 2, codeBuf, {50, 100, 60, 255}, 1);
-
-            // Mapped name + primary marker
-            if (!entries[i].mappedName.empty()) {
-                bool isPrimary = false;
-                auto pi = g_primaryFace.find(entries[i].mappedName);
-                if (pi != g_primaryFace.end() && pi->second == entries[i].code)
-                    isPrimary = true;
-                std::string label = entries[i].mappedName;
-                if (isPrimary) label += " *";
-                SDL_Color labelCol = isPrimary ? SDL_Color{255, 220, 50, 255} : SDL_Color{50, 220, 80, 255};
-                sdlDrawText(g_renderer, fx, fy + thumbH + 12, label.c_str(), labelCol, 1);
-            }
-        }
-
-        // Footer
-        int helpY = winH - footerH + 4;
-        SDL_SetRenderDrawColor(g_renderer, 25, 50, 30, 255);
-        SDL_Rect divider = {pad, helpY - 6, winW - pad * 2, 1};
-        SDL_RenderFillRect(g_renderer, &divider);
-
-        sdlDrawText(g_renderer, pad, helpY,
-                    "1=SNAKE 2=CAMPBELL 3=NAOMI 4=MEYLING 5=NASTASHA 6=OTACON 7=MERYL",
-                    {60, 140, 80, 255}, 1);
-        sdlDrawText(g_renderer, pad, helpY + 12,
-                    "8=NINJA 9=MILLER 0=WOLF A=NOISY B=JIMHOUSEMA C=LIQUID",
-                    {60, 140, 80, 255}, 1);
-        sdlDrawText(g_renderer, pad, helpY + 28,
-                    "Left-click+key=Assign  Right-click=Set primary (*)  S=Save  U=Unmap  Q=Quit",
-                    {40, 100, 55, 255}, 1);
-
-        char mappedBuf[64];
-        int mappedCount = 0;
-        for (auto &e : entries) if (!e.mappedName.empty()) mappedCount++;
-        snprintf(mappedBuf, sizeof(mappedBuf), "%d/%zu mapped", mappedCount, entries.size());
-        int mw = sdlTextWidth(mappedBuf, 1);
-        sdlDrawText(g_renderer, winW - pad - mw, helpY + 28, mappedBuf, {50, 100, 60, 255}, 1);
-
-        SDL_RenderPresent(g_renderer);
-        std::this_thread::sleep_for(std::chrono::milliseconds(33));
-    }
-
-    // Cleanup mapper textures
-    for (auto &fe : entries) SDL_DestroyTexture(fe.tex);
-}
 
 // ── Main ──
 
@@ -2632,7 +2397,7 @@ static void printUsage(const char *prog) {
     printf("  --search <text>       Search conversations by caption text or character\n");
     printf("  --disc-file <path>    File to extract from disc image (default: MGS/VOX.DAT)\n");
     printf("  --face-dat <path>     Path to FACE.DAT file\n");
-    printf("  --map-faces           Open face mapping GUI (requires FACE.DAT)\n");
+    // face mapping is hardcoded in initFaceMapping()
     printf("  --info                Show file info only\n");
     printf("\nDisc images (.bin/.cue/.iso) are supported directly.\n");
 }
@@ -2659,7 +2424,7 @@ int main(int argc, char *argv[]) {
     bool useLang1 = false, useLang2 = false;
     bool noPlay = false, infoOnly = false;
     bool listBanks = false;
-    bool mapFaces = false;
+    // bool mapFaces removed
     int bankNum = -1;
 
     for (int i = 2; i < argc; i++) {
@@ -2672,7 +2437,7 @@ int main(int argc, char *argv[]) {
         else if (arg == "--disc-file" && i + 1 < argc) discFile = argv[++i];
         else if (arg == "--search" && i + 1 < argc) searchQuery = argv[++i];
         else if (arg == "--face-dat" && i + 1 < argc) faceDatArg = argv[++i];
-        else if (arg == "--map-faces") mapFaces = true;
+        // --map-faces removed
         else if (arg == "--no-play") noPlay = true;
         else if (arg == "--info") infoOnly = true;
         else if (arg == "--list") listBanks = true;
@@ -2730,28 +2495,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Load face mapping
-    {
-        std::string mappingPath = findFaceMappingFile(inputPath);
-        if (!mappingPath.empty()) loadFaceMapping(mappingPath);
-    }
-
-    // Apply mapping: FACE.DAT faces -> g_faces
+    // Apply hardcoded face mapping
+    initFaceMapping();
     if (!g_gameFaces.empty() && !g_faceMapping.empty()) {
         applyFaceMapping();
-    }
-
-    // --map-faces mode
-    if (mapFaces) {
-        if (g_gameFaces.empty()) {
-            fprintf(stderr, "No FACE.DAT loaded. Provide a disc image or use --face-dat <path>.\n");
-            return 1;
-        }
-        initSDL();
-        sdlFaceMapper();
-        applyFaceMapping();
-        cleanupSDL();
-        return 0;
     }
 
     // ── Disc image mode ──
