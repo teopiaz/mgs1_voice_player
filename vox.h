@@ -27,7 +27,7 @@ enum VoxCodes {
 };
 
 enum AnimCodes {
-    Sleep = 1, CharaName = 2, CharaTrack = 4,
+    AnimSleep = 1, CharaName = 2, CharaTrack = 4,
     AnimEyes = 8, AnimLips1 = 9, AnimLips2 = 10,
     AnimLips3 = 11, AnimLips4 = 12
 };

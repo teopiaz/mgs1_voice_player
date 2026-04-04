@@ -216,7 +216,7 @@ static LipsResult readLips(const std::vector<uint8_t> &data, int i, int &trackDu
         auto value = GetLowNibble(type);
 
         switch (code) {
-        case AnimCodes::Sleep: {
+        case AnimCodes::AnimSleep: {
             if ((size_t)(j+1) >= data.size()) goto lips_end;
             auto time = GetChar(data, j + 1);
             j++;
@@ -446,7 +446,7 @@ BankEntry scanBank(const std::vector<uint8_t> &data, size_t bankStart, size_t ba
                     int type = GetChar(data, j);
                     auto c = GetHighNibble(type);
                     if (c == 0) break;
-                    if (c == AnimCodes::Sleep) { j++; continue; }
+                    if (c == AnimCodes::AnimSleep) { j++; continue; }
                     if (c == AnimCodes::CharaName && j + 2 < data.size()) {
                         auto chara = fromBigEndian16(GetShort(data, j + 1));
                         std::string name = resolveCharaName(chara);
