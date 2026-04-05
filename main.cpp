@@ -45,7 +45,8 @@
 
 // browser is declared in browser.cpp
 void sdlBrowser(const std::string &title, const std::vector<uint8_t> &fileData,
-                const std::vector<BankEntry> &banks, bool useLang1, bool useLang2);
+                const std::vector<BankEntry> &banks, bool useLang1, bool useLang2,
+                const FmvBrowserCtx *fmv = nullptr);
 
 // ── Main ──
 
@@ -87,6 +88,18 @@ static std::string findRadioDat(const std::string &inputPath) {
     std::vector<std::string> candidates = {
         dir + "/RADIO.DAT",
         dir + "/../MGS/RADIO.DAT",
+    };
+    for (auto &c : candidates) {
+        if (access(c.c_str(), R_OK) == 0) return c;
+    }
+    return "";
+}
+
+static std::string findZmovieStr(const std::string &inputPath) {
+    auto dir = inputPath.substr(0, inputPath.find_last_of("/\\"));
+    std::vector<std::string> candidates = {
+        dir + "/ZMOVIE.STR",
+        dir + "/../MGS/ZMOVIE.STR",
     };
     for (auto &c : candidates) {
         if (access(c.c_str(), R_OK) == 0) return c;
@@ -186,12 +199,51 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Found ZMOVIE.STR: LBA=%u, size=%.1f MB\n",
                     file.lba, file.size / (1024.0 * 1024.0));
             strData = discReadFile(disc, file);
+
+            // Extract XA audio while disc is still open (BIN only)
+            if (!listFmv && fmvNum >= 0) {
+                auto movies = parseFmvToc(strData);
+                if (fmvNum < (int)movies.size()) {
+                    auto &m = movies[fmvNum];
+                    uint32_t totalSectors = (uint32_t)(strData.size() / 2048);
+                    uint32_t endSector = (fmvNum + 1 < (int)movies.size())
+                                        ? (uint32_t)movies[fmvNum + 1].startSector
+                                        : totalSectors;
+                    FmvAudio fmvAudio;
+                    if (extractFmvAudio(disc, file.lba, m, endSector, fmvAudio)) {
+                        fprintf(stderr, "XA audio: %dHz %s, %.1fs\n",
+                                fmvAudio.freq,
+                                fmvAudio.channels == 2 ? "stereo" : "mono",
+                                (double)fmvAudio.pcm.size() / (fmvAudio.freq * fmvAudio.channels));
+                        fclose(disc.fp);
+
+                        if (!isZmovieStr(strData)) {
+                            fprintf(stderr, "File does not appear to be a valid ZMOVIE.STR.\n");
+                            return 1;
+                        }
+                        initSDL();
+                        playFmv(strData, fmvNum, &fmvAudio);
+                        cleanupSDL();
+                        return 0;
+                    }
+                }
+            }
             fclose(disc.fp);
         } else {
-            // Load directly from file
-            std::ifstream file(inputPath, std::ios::binary);
+            // Try to find ZMOVIE.STR next to the input file (e.g. VOX.DAT given)
+            std::string strPath = inputPath;
+            std::string upperInput = inputPath;
+            std::transform(upperInput.begin(), upperInput.end(), upperInput.begin(), ::toupper);
+            if (upperInput.find("ZMOVIE.STR") == std::string::npos) {
+                std::string found = findZmovieStr(inputPath);
+                if (!found.empty()) {
+                    fprintf(stderr, "Found ZMOVIE.STR: %s\n", found.c_str());
+                    strPath = found;
+                }
+            }
+            std::ifstream file(strPath, std::ios::binary);
             if (!file) {
-                fprintf(stderr, "Failed to open: %s\n", inputPath.c_str());
+                fprintf(stderr, "Failed to open: %s\n", strPath.c_str());
                 return 1;
             }
             strData.assign(std::istreambuf_iterator<char>(file),
@@ -344,6 +396,20 @@ int main(int argc, char *argv[]) {
 
         fprintf(stderr, "Reading from disc...\n");
         auto fileData = discReadFile(disc, file);
+
+        // Try to load ZMOVIE.STR for FMV entries in the browser
+        FmvBrowserCtx fmvCtx;
+        {
+            auto strFile = discFindFile(disc, "MGS/ZMOVIE.STR");
+            if (strFile.size > 0) {
+                fprintf(stderr, "Found ZMOVIE.STR: LBA=%u, size=%.1f MB\n",
+                        strFile.lba, strFile.size / (1024.0 * 1024.0));
+                fmvCtx.strData = discReadFile(disc, strFile);
+                fmvCtx.movies  = parseFmvToc(fmvCtx.strData);
+                fmvCtx.binPath = binPath;
+                fmvCtx.strLba  = strFile.lba;
+            }
+        }
         fclose(disc.fp);
 
         fprintf(stderr, "Scanning banks...\n");
@@ -405,7 +471,8 @@ int main(int argc, char *argv[]) {
         }
 
         initSDL(); initFaceTextures(); initMouthTextures();
-        sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
+        sdlBrowser(archiveName, fileData, banks, useLang1, useLang2,
+                   fmvCtx.movies.empty() ? nullptr : &fmvCtx);
         cleanupSDL();
         return 0;
     }
@@ -535,12 +602,28 @@ int main(int argc, char *argv[]) {
             return 0;
         }
 
+        // Try to load ZMOVIE.STR from the filesystem for FMV browser entries
+        FmvBrowserCtx fmvCtx;
+        {
+            std::string strPath = findZmovieStr(inputPath);
+            if (!strPath.empty()) {
+                std::ifstream sf(strPath, std::ios::binary);
+                if (sf) {
+                    fmvCtx.strData.assign(std::istreambuf_iterator<char>(sf), {});
+                    sf.close();
+                    fmvCtx.movies = parseFmvToc(fmvCtx.strData);
+                    // No binPath: filesystem STR has no raw sectors for audio
+                }
+            }
+        }
+
         // Interactive browser (default for archives)
         initSDL(); initFaceTextures(); initMouthTextures();
         std::string archiveName = inputPath;
         auto slash = archiveName.find_last_of("/\\");
         if (slash != std::string::npos) archiveName = archiveName.substr(slash + 1);
-        sdlBrowser(archiveName, fileData, banks, useLang1, useLang2);
+        sdlBrowser(archiveName, fileData, banks, useLang1, useLang2,
+                   fmvCtx.movies.empty() ? nullptr : &fmvCtx);
         cleanupSDL();
         return 0;
     }

@@ -6,7 +6,7 @@ SDL_Renderer *g_renderer = nullptr;
 std::map<std::string, SDL_Texture*> g_faceTextures;
 
 void initSDL() {
-    SDL_Init(SDL_INIT_VIDEO);
+    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
     g_window = SDL_CreateWindow("MGS1 Voice Player",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         768, 576, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);

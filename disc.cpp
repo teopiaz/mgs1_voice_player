@@ -17,6 +17,12 @@ bool discReadSector(DiscImage &disc, uint32_t lba, uint8_t *buf) {
     return fread(buf, 1, 2048, disc.fp) == 2048;
 }
 
+bool discReadSectorRange(DiscImage &disc, uint32_t lba, int from, uint8_t *buf, int len) {
+    if (disc.sectorSize != 2352) return false;
+    if (fseek(disc.fp, (long)lba * 2352 + from, SEEK_SET) != 0) return false;
+    return (int)fread(buf, 1, len, disc.fp) == len;
+}
+
 bool discDetectFormat(DiscImage &disc) {
     // Try to find ISO9660 PVD signature "CD001" at sector 16
     uint8_t buf[2048];

@@ -724,6 +724,120 @@ done:
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  XA ADPCM Decoder  (derived from PCSX-Redux decode_xa.cc, GPL2+)
+// ═══════════════════════════════════════════════════════════════════════════
+
+static const double s_xa_k0[4] = { 0.0,     0.9375,   1.796875,  1.53125  };
+static const double s_xa_k1[4] = { 0.0,     0.0,     -0.8125,   -0.859375 };
+static const int    s_headtab[4] = { 0, 2, 8, 10 };  // byte offsets into group header
+
+struct XaChanState { int32_t y0 = 0, y1 = 0; };
+
+// Decode 28 4-bit ADPCM samples from 7 packed uint16_t words (nibble-per-sample).
+// filter_range: bits 7:4 = filter id, bits 3:0 = range shift
+// inc: 1=mono, 2=interleaved stereo
+static void xaDecodeBlock(XaChanState &st, uint8_t filter_range,
+                           const uint16_t *blockp, int16_t *destp, int inc) {
+    static const int SH = 4, SHC = 10;
+    int fid = (filter_range >> 4) & 3;
+    int rng = filter_range & 0x0f;
+    const int ik0 = (int)((-s_xa_k0[fid]) * (1 << SHC));
+    const int ik1 = (int)((-s_xa_k1[fid]) * (1 << SHC));
+    int32_t y0 = st.y0, y1 = st.y1;
+
+    for (int i = 0; i < 7; i++) {
+        uint16_t w = blockp[i];
+        // Extract four nibbles, highest first (x[0] is first in time = lowest nibble)
+        int32_t x[4];
+        x[3] = (int16_t)( w         & 0xf000) >> rng;  x[3] <<= SH;
+        x[2] = (int16_t)((w <<  4)  & 0xf000) >> rng;  x[2] <<= SH;
+        x[1] = (int16_t)((w <<  8)  & 0xf000) >> rng;  x[1] <<= SH;
+        x[0] = (int16_t)((w << 12)  & 0xf000) >> rng;  x[0] <<= SH;
+        for (int n = 0; n < 4; n++) {
+            x[n] -= (ik0 * y0 + ik1 * y1) >> SHC;
+            y1 = y0;  y0 = x[n];
+            x[n] = std::max(x[n], -(32768 << SH));
+            x[n] = std::min(x[n],   32767 << SH);
+            *destp = (int16_t)(x[n] >> SH);
+            destp += inc;
+        }
+    }
+    st.y0 = y0;  st.y1 = y1;
+}
+
+// Decode 2304 bytes (18 × 128) of XA ADPCM into 'out' (PCM int16, interleaved stereo).
+// Only handles 4-bit ADPCM (levels B/C), which MGS uses.
+static void xaDecodeSector(const uint8_t *data, uint8_t coding,
+                            XaChanState &L, XaChanState &R,
+                            std::vector<int16_t> &out) {
+    if (((coding >> 4) & 1) != 0) return;   // skip 8-bit (level A, not used by MGS)
+    bool stereo = (coding & 1) != 0;
+    uint16_t blk[7];
+
+    for (int j = 0; j < 18; j++) {
+        const uint8_t *grp  = data + j * 128;
+        const uint8_t *adata = grp + 16;  // audio payload after 16-byte header
+
+        for (int i = 0; i < 4; i++) {     // 4 sub-blocks for 4-bit ADPCM
+            int base = (int)out.size();
+            out.resize(base + (stereo ? 56 : 28));
+            int16_t *dst = out.data() + base;
+
+            // Left / mono channel: low nibbles of bytes 0,4,8,12 across 7 rows
+            const uint8_t *sdp = adata + i;
+            for (int k = 0; k < 7; k++, sdp += 16)
+                blk[k] = (uint16_t)(sdp[0] & 0x0f)
+                        | ((uint16_t)(sdp[4]  & 0x0f) << 4)
+                        | ((uint16_t)(sdp[8]  & 0x0f) << 8)
+                        | ((uint16_t)(sdp[12] & 0x0f) << 12);
+            xaDecodeBlock(L, grp[s_headtab[i] + 0], blk, dst + 0, stereo ? 2 : 1);
+
+            if (stereo) {
+                // Right channel: high nibbles
+                sdp = adata + i;
+                for (int k = 0; k < 7; k++, sdp += 16)
+                    blk[k] = (uint16_t)(sdp[0] >> 4)
+                            | ((uint16_t)(sdp[4]  >> 4) << 4)
+                            | ((uint16_t)(sdp[8]  >> 4) << 8)
+                            | ((uint16_t)(sdp[12] >> 4) << 12);
+                xaDecodeBlock(R, grp[s_headtab[i] + 1], blk, dst + 1, 2);
+            }
+        }
+    }
+}
+
+bool extractFmvAudio(DiscImage &disc, uint32_t strLba,
+                     const FmvMovie &movie, uint32_t endSectorInStr,
+                     FmvAudio &out) {
+    out.pcm.clear();
+    if (disc.sectorSize != 2352) return false;  // need raw BIN sectors
+
+    XaChanState L, R;
+    bool first = true;
+    uint8_t subhdr[8];
+    uint8_t adata[2304];
+
+    for (uint32_t sec = (uint32_t)movie.startSector; sec < endSectorInStr; sec++) {
+        uint32_t lba = strLba + sec;
+        if (!discReadSectorRange(disc, lba, 16, subhdr, 8)) break;
+
+        uint8_t submode = subhdr[2];
+        uint8_t coding  = subhdr[3];
+        if (!(submode & 0x04)) continue;   // not an audio sector
+
+        if (!discReadSectorRange(disc, lba, 24, adata, 2304)) break;
+
+        if (first) {
+            out.freq     = (coding & 0x04) ? 18900 : 37800;
+            out.channels = (coding & 0x01) ? 2 : 1;
+            first = false;
+        }
+        xaDecodeSector(adata, coding, L, R, out.pcm);
+    }
+    return !out.pcm.empty();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  Listing
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -748,7 +862,8 @@ void listFmvMovies(const std::vector<uint8_t> &data) {
 //  SDL2 Playback
 // ═══════════════════════════════════════════════════════════════════════════
 
-void playFmv(const std::vector<uint8_t> &strData, int movieIndex) {
+void playFmv(const std::vector<uint8_t> &strData, int movieIndex,
+             const FmvAudio *audio) {
     auto movies = parseFmvToc(strData);
     if (movies.empty()) {
         fprintf(stderr, "No movies found in STR data.\n");
@@ -794,6 +909,27 @@ void playFmv(const std::vector<uint8_t> &strData, int movieIndex) {
         return;
     }
 
+    // Open SDL audio device if audio was provided
+    SDL_AudioDeviceID audioDev = 0;
+    if (audio && !audio->pcm.empty()) {
+        SDL_AudioSpec want = {}, got = {};
+        want.freq     = audio->freq;
+        want.format   = AUDIO_S16LSB;
+        want.channels = (uint8_t)audio->channels;
+        want.samples  = 4096;
+        audioDev = SDL_OpenAudioDevice(nullptr, 0, &want, &got, 0);
+        if (audioDev > 0) {
+            SDL_QueueAudio(audioDev, audio->pcm.data(),
+                           (uint32_t)(audio->pcm.size() * sizeof(int16_t)));
+            SDL_PauseAudioDevice(audioDev, 0);
+            fprintf(stderr, "Audio: %dHz %s, %.1fs\n",
+                    audio->freq, audio->channels == 2 ? "stereo" : "mono",
+                    (double)audio->pcm.size() / (audio->freq * audio->channels));
+        } else {
+            fprintf(stderr, "SDL audio open failed: %s\n", SDL_GetError());
+        }
+    }
+
     bool running = true;
     bool paused = false;
     int currentFrame = 0;
@@ -824,15 +960,22 @@ void playFmv(const std::vector<uint8_t> &strData, int movieIndex) {
                             pauseAccum += std::chrono::duration<double, std::milli>(
                                 now - pauseStart).count();
                         }
+                        if (audioDev > 0) SDL_PauseAudioDevice(audioDev, paused ? 1 : 0);
                         break;
                     case SDLK_LEFT:
                         // Seek backward 15 frames (1 second)
                         currentFrame = std::max(0, currentFrame - 15);
                         startTime = std::chrono::steady_clock::now();
                         pauseAccum = 0;
-                        // Reset timing: pretend we just started at currentFrame
                         startTime -= std::chrono::milliseconds(
                             (int)(currentFrame * frameDuration));
+                        if (audioDev > 0 && audio) {
+                            int off = currentFrame * (audio->freq / 15) * audio->channels;
+                            off = std::max(0, std::min(off, (int)audio->pcm.size()));
+                            SDL_ClearQueuedAudio(audioDev);
+                            SDL_QueueAudio(audioDev, audio->pcm.data() + off,
+                                           (uint32_t)((audio->pcm.size() - off) * sizeof(int16_t)));
+                        }
                         break;
                     case SDLK_RIGHT:
                         // Seek forward 15 frames
@@ -841,6 +984,13 @@ void playFmv(const std::vector<uint8_t> &strData, int movieIndex) {
                         pauseAccum = 0;
                         startTime -= std::chrono::milliseconds(
                             (int)(currentFrame * frameDuration));
+                        if (audioDev > 0 && audio) {
+                            int off = currentFrame * (audio->freq / 15) * audio->channels;
+                            off = std::max(0, std::min(off, (int)audio->pcm.size()));
+                            SDL_ClearQueuedAudio(audioDev);
+                            SDL_QueueAudio(audioDev, audio->pcm.data() + off,
+                                           (uint32_t)((audio->pcm.size() - off) * sizeof(int16_t)));
+                        }
                         break;
                     default:
                         break;
@@ -923,6 +1073,7 @@ void playFmv(const std::vector<uint8_t> &strData, int movieIndex) {
         }
     }
 
+    if (audioDev > 0) SDL_CloseAudioDevice(audioDev);
     SDL_DestroyTexture(tex);
     fprintf(stderr, "FMV playback ended.\n");
 }

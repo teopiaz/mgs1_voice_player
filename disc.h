@@ -20,6 +20,8 @@ struct IsoFile {
 };
 
 bool discReadSector(DiscImage &disc, uint32_t lba, uint8_t *buf);
+// Read arbitrary byte range within a raw 2352-byte sector (BIN only)
+bool discReadSectorRange(DiscImage &disc, uint32_t lba, int from, uint8_t *buf, int len);
 bool discDetectFormat(DiscImage &disc);
 IsoFile discFindFile(DiscImage &disc, const std::string &targetPath);
 std::vector<uint8_t> discReadFile(DiscImage &disc, const IsoFile &file);
